@@ -32,6 +32,9 @@ local CONFIG = {
 	SfxMax = 10,
 	ShortMax = 45,
 	LongMin = 300,
+	ToggleDecal = 489802119,
+	GuiProbeMax = 60,
+	BackgroundDecal = 5252447904,
 }
 
 local NONE_MSG = "audio may have been removed/banned"
@@ -275,6 +278,8 @@ local function metaScan(node, m, depth)
 				elseif lk == "durationms" or lk == "durationmilliseconds" then
 					local n = tonumber(v)
 					if n and n > 0 and not m.dur then m.dur = n / 1000 end
+				elseif tv == "string" and (lk == "artist" or lk == "artistname") then
+					if not m.artist and trim(v) ~= "" then m.artist = v end
 				elseif tv == "string" and (lk == "audiotype" or lk == "audiosubtype" or lk == "subtype" or lk == "audiocategory" or lk == "category") then
 					local s = v:lower()
 					if s:find("effect", 1, true) or s:find("sfx", 1, true) then
@@ -312,6 +317,7 @@ local function collect(node, out, depth)
 		if m.dur then item.dur = m.dur end
 		if m.sub then item.sub = m.sub end
 		if m.tags then item.tags = m.tags end
+		if m.artist then item.artist = clean(m.artist) end
 		out[#out + 1] = item
 		return
 	end
@@ -331,18 +337,19 @@ local QC = {}
 local PLAT = { cur = "audio", custom = {}, down = false, downAt = 0, noted = false }
 local W = {}
 
-function PLAT.eff()
-	if PLAT.cur == "audio" and PLAT.down and os.clock() - PLAT.downAt > 120 then PLAT.down = false end
-	if PLAT.cur == "audio" and PLAT.down then return "catalog" end
-	return PLAT.cur
+function PLAT.eff(p)
+	p = p or PLAT.cur
+	if p == "audio" and PLAT.down and os.clock() - PLAT.downAt > 120 then PLAT.down = false end
+	if p == "audio" and PLAT.down then return "catalog" end
+	return p
 end
 
-function PLAT.key(q)
-	return PLAT.eff() .. "|" .. q:lower()
+function PLAT.key(q, p)
+	return PLAT.eff(p) .. "|" .. q:lower()
 end
 
-local function qcache(q)
-	local key = PLAT.key(q)
+local function qcache(q, plat)
+	local key = PLAT.key(q, plat)
 	local c = QC[key]
 	if not c then
 		c = { pages = {}, P = nil, tokens = { [0] = "" } }
@@ -589,8 +596,8 @@ local function fetchEp(c, q, k, ep)
 	return out
 end
 
-local function fetchServerPage(c, q, k)
-	local p = PLAT.eff()
+local function fetchServerPage(c, q, k, plat)
+	local p = PLAT.eff(plat)
 	if p == "audio" then
 		local r = fetchEp(c, q, k, c.ep or 2)
 		if r == nil and k == 0 and c.P == nil and not c.ep then
@@ -614,29 +621,121 @@ local function fetchServerPage(c, q, k)
 	return W.fetch(spec, q, k)
 end
 
-local function getItems(q, startIdx, count)
-	local c = qcache(q)
+local AUTH = { FILE = "BoomboxBlockedAuthors.json", list = {}, keys = {}, hits = 0, mark = 0 }
+
+function AUTH.norm(s)
+	return (tostring(s or ""):lower():gsub("[%s%p%c]", ""))
+end
+
+function AUTH.any()
+	return next(AUTH.keys) ~= nil
+end
+
+function AUTH.hitText(text)
+	if not AUTH.any() then return false end
+	local n = AUTH.norm(text)
+	if n == "" then return false end
+	for key in pairs(AUTH.keys) do
+		if n:find(key, 1, true) then return true end
+	end
+	return false
+end
+
+function AUTH.hit(item)
+	if type(item) ~= "table" or not AUTH.any() then return false end
+	return AUTH.hitText(item.author) or AUTH.hitText(item.artist)
+end
+
+function AUTH.save()
+	if not writefile then return end
+	pcall(function() writefile(AUTH.FILE, HttpService:JSONEncode({ authors = AUTH.list })) end)
+end
+
+function AUTH.add(name)
+	name = clean(name)
+	local key = AUTH.norm(name)
+	if #key < 3 then return false, "Author names need at least 3 letters or numbers." end
+	if AUTH.keys[key] then return false, name:sub(1, 30) .. " is already blocked." end
+	if #AUTH.list >= 100 then return false, "The blocked authors list is full (100)." end
+	AUTH.keys[key] = name
+	AUTH.list[#AUTH.list + 1] = name
+	return true
+end
+
+function AUTH.remove(arg)
+	arg = trim(arg)
+	local idx = nil
+	local n = tonumber(arg)
+	if n and AUTH.list[n] then
+		idx = n
+	else
+		local key = AUTH.norm(arg)
+		if key == "" then return nil end
+		for i, name in ipairs(AUTH.list) do
+			if AUTH.norm(name) == key then
+				idx = i
+				break
+			end
+		end
+		if not idx then
+			for i, name in ipairs(AUTH.list) do
+				if AUTH.norm(name):find(key, 1, true) then
+					if idx then return nil, "many" end
+					idx = i
+				end
+			end
+		end
+	end
+	if not idx then return nil end
+	local name = table.remove(AUTH.list, idx)
+	AUTH.keys[AUTH.norm(name)] = nil
+	return name
+end
+
+function AUTH.load()
+	if not (isfile and readfile) then return end
+	pcall(function()
+		if not isfile(AUTH.FILE) then return end
+		local d = HttpService:JSONDecode(readfile(AUTH.FILE))
+		if type(d) ~= "table" or type(d.authors) ~= "table" then return end
+		for _, name in ipairs(d.authors) do
+			if type(name) == "string" then AUTH.add(name) end
+		end
+	end)
+end
+AUTH.load()
+
+local function getItems(q, startIdx, count, plat, raw)
+	local c = qcache(q, plat)
 	if not c.P then
-		local first = fetchServerPage(c, q, 0)
+		local first = fetchServerPage(c, q, 0, plat)
 		if not first or #first == 0 then return {} end
 		c.pages[0] = first
 		c.P = (#first <= CONFIG.PerPage) and CONFIG.PerPage or #first
 	end
-	local P, out = c.P, {}
+	local P, out, hidden = c.P, {}, 0
+	local filter = (not raw) and AUTH.any()
 	for k = math.floor(startIdx / P), math.floor((startIdx + count - 1) / P) do
 		local pg = c.pages[k]
 		if not pg then
-			pg = fetchServerPage(c, q, k)
-			if pg == nil then return out, "far" end
+			pg = fetchServerPage(c, q, k, plat)
+			if pg == nil then return out, "far", hidden end
 			c.pages[k] = pg
 		end
 		for i, item in ipairs(pg) do
 			local g = k * P + (i - 1)
-			if g >= startIdx and g < startIdx + count then out[#out + 1] = { idx = g + 1, item = item } end
+			if g >= startIdx and g < startIdx + count then
+				if filter and AUTH.hit(item) then
+					hidden = hidden + 1
+					AUTH.hits = AUTH.hits + 1
+				else
+					out[#out + 1] = { idx = g + 1, item = item }
+				end
+			end
 		end
 		if #pg < P then break end
 	end
-	return out
+	return out, nil, hidden
 end
 
 local function searchFirst(q)
@@ -969,8 +1068,9 @@ local function strictFind(title, author, want, kind)
 	for _, q in ipairs(variants) do
 		local idx, exact, strong = 0, 0, 0
 		while idx < CONFIG.StrictDepth do
-			local got = getItems(q, idx, CONFIG.PerPage)
-			if #got == 0 then break end
+			local got, _, hid = getItems(q, idx, CONFIG.PerPage)
+			hid = hid or 0
+			if #got + hid == 0 then break end
 			for _, e in ipairs(got) do
 				local sc, frac = strictScore(e.item, qw, aw)
 				local m = sc and K.match(e.item, kind) or "no"
@@ -991,7 +1091,7 @@ local function strictFind(title, author, want, kind)
 				end
 			end
 			idx = idx + CONFIG.PerPage
-			if #got < CONFIG.PerPage or exact >= want then break end
+			if #got + hid < CONFIG.PerPage or exact >= want then break end
 			if exact >= 1 and #order >= want and (#aw == 0 or authorHit) then break end
 		end
 		if strong >= 1 then break end
@@ -1061,7 +1161,7 @@ local function strictList(query, need)
 		end
 		if longest then tries[#tries + 1] = longest end
 		for _, tq in ipairs(tries) do
-			if tq ~= "" and #getItems(tq, 0, 1) > 0 then
+			if tq ~= "" and #getItems(tq, 0, 1, nil, true) > 0 then
 				s.q = tq
 				break
 			end
@@ -1077,8 +1177,9 @@ local function strictList(query, need)
 		local chunkEnd = s.scanned + (first and CONFIG.StrictDepth or 30)
 		local add = {}
 		while s.scanned < chunkEnd do
-			local got = getItems(s.q, s.scanned, CONFIG.PerPage)
-			if #got == 0 then
+			local got, _, hid = getItems(s.q, s.scanned, CONFIG.PerPage)
+			hid = hid or 0
+			if #got + hid == 0 then
 				s.done = true
 				break
 			end
@@ -1090,7 +1191,7 @@ local function strictList(query, need)
 				end
 			end
 			s.scanned = s.scanned + CONFIG.PerPage
-			if #got < CONFIG.PerPage then
+			if #got + hid < CONFIG.PerPage then
 				s.done = true
 				break
 			end
@@ -1128,16 +1229,20 @@ local function resolveGenre(s)
 end
 
 local function randomFor(keyword)
-	local first = getItems(keyword, 0, 1)
+	local first = getItems(keyword, 0, 1, nil, true)
 	if #first == 0 then return nil end
 	local c = QC[PLAT.key(keyword)]
 	local P = c and c.P or CONFIG.PerPage
 	local eff = PLAT.eff()
 	local maxPage = (eff == "audio") and 5 or ((eff == "catalog") and 20 or 0)
-	local g = math.random(0, maxPage) * P + math.random(0, P - 1)
-	local got = getItems(keyword, g, 1)
-	if #got == 0 then got = getItems(keyword, math.random(0, P - 1), 1) end
-	return (got[1] and got[1].item) or first[1].item
+	for attempt = 1, 8 do
+		local g = (attempt <= 4 and math.random(0, maxPage) * P or 0) + math.random(0, P - 1)
+		local got = getItems(keyword, g, 1, nil, true)
+		local it = got[1] and got[1].item
+		if it and not AUTH.hit(it) then return it end
+	end
+	for _, e in ipairs(getItems(keyword, 0, CONFIG.PerPage)) do return e.item end
+	return nil
 end
 
 function K.random(keyword, kind)
@@ -1500,7 +1605,7 @@ local CMD_LINES = {
 	"Boombox commands (2/6): /skip | /queue | /queue remove <number|title|last> | /queue clear | /volume <0-10>",
 	"Boombox commands (3/6): /audio search <words> [page 1-1000] | /audio next | /audio prev | /audio id <number> | /audio grab id <title> [author]",
 	"Boombox commands (4/6): /album create <name> | /album load <name> | /album add <audio> <album> | /album delete <name> | /album audio remove <audio> <album>",
-	"Boombox commands (5/6): /search platform [name] | /search platform add <name> <url> | /album list [name] | /album skip | /album stop",
+	"Boombox commands (5/6): /search platform [name] | /search platform add <name> <url> | /search author block|unblock|list <name> | /album list [name] | /album skip | /album stop",
 	"Boombox commands (6/6): /audio help [command] | /cmds | owner only: /whitelist <player> | /blacklist <player> | /audio access everyone|friends|me | /audio strict on|off",
 }
 local HELP = {
@@ -1529,6 +1634,8 @@ local HELP = {
 	remove = "/album audio remove <audio> <album> - removes one audio from your album. <audio> = its number in /album list, its id or part of its title.",
 	list = "/album list - shows your albums. /album list <name> [page] - shows the audios in that album with their numbers.",
 	albumskip = "/album skip - jumps to the next audio of the album that is playing. /album stop - removes the album from the queue. Only who loaded it or the owner.",
+	author = "/search author block <name> - hides that author: their audios never show in searches and never play. unblock <name> | list | clear. Matches part of the name. Saved. Owner only.",
+	gui = "The boombox button on the right opens the GUI. Buttons page: fly, hide gui, skip, stop, queue, volume, commands. Search page: magnifier tab - search audios from many platforms with filters.",
 	help = "/audio help [command] - explains a command, for example /audio help search. Without a command it lists them all.",
 }
 local HELP_ALIAS = { next = "search", prev = "search", previous = "search", page = "search", commands = "cmds",
@@ -1536,7 +1643,9 @@ local HELP_ALIAS = { next = "search", prev = "search", previous = "search", page
 	allow = "whitelist", block = "blacklist", ban = "blacklist", wl = "whitelist", bl = "blacklist",
 	albums = "album", playlist = "album", playlists = "album", exact = "strict", vol = "volume", loud = "volume", loudness = "volume",
 	q = "queue", queued = "queue", sfx = "types", long = "types", song = "types", short = "types", type = "types", kind = "types",
-	platforms = "platform", source = "platform", site = "platform", sites = "platform" }
+	platforms = "platform", source = "platform", site = "platform", sites = "platform",
+	authors = "author", creator = "author", artist = "author", blocked = "author", filter = "author", filters = "author",
+	menu = "gui", window = "gui", ui = "gui", buttons = "gui", panel = "gui" }
 local ALBUM_SUB = { stop = "albumskip", skip = "albumskip", new = "create", make = "create", del = "delete", destroy = "delete", rm = "remove",
 	audio = "remove", show = "list", view = "list", play = "load" }
 
@@ -1553,6 +1662,7 @@ local function showHelp(name)
 	local first, second = name:match("^(%S+)%s*(%S*)")
 	name = first or ""
 	if name == "search" and second == "platform" then name = "platform" end
+	if name == "search" and (second == "author" or second == "authors") then name = "author" end
 	if name == "album" and second ~= "" then
 		name = ALBUM_SUB[second] or second
 		if not HELP[name] then name = "album" end
@@ -1598,6 +1708,10 @@ end
 local NOW = nil
 
 local function noneFound(strictNote, kind)
+	if AUTH.hits > AUTH.mark then
+		sendChat("Everything I found was from a blocked author. /search author list shows who is blocked.")
+		return
+	end
 	if kind then
 		sendChat("No " .. K.name[kind] .. " matched that - try it without '" .. kind .. "'.")
 	else
@@ -1629,6 +1743,7 @@ local function doPlay(rest, who)
 		return
 	end
 	LASTERR = nil
+	AUTH.mark = AUTH.hits
 	local cands, kind = {}, nil
 
 	local pick = low:match("^pick%s+(%d+)$")
@@ -1694,7 +1809,7 @@ end
 
 local function listPage(L, query, page)
 	local startIdx = (page - 1) * CONFIG.PerPage
-	local got, why
+	local got, why, hid
 	if CONFIG.Strict then
 		local s = strictList(query, page * CONFIG.PerPage)
 		got = {}
@@ -1711,10 +1826,12 @@ local function listPage(L, query, page)
 			return
 		end
 	else
-		got, why = getItems(query, startIdx, CONFIG.PerPage)
+		got, why, hid = getItems(query, startIdx, CONFIG.PerPage)
 	end
 	if #got == 0 then
-		if page == 1 then
+		if (hid or 0) > 0 then
+			sendChat("Every result on that page is from a blocked author. Try /audio next for more, or /search author list to see who is blocked.")
+		elseif page == 1 then
 			sendChat("No audios found for that search.")
 			if LASTERR then problem("The audio search request failed (" .. LASTERR .. ").") end
 		elseif why == "far" then
@@ -1887,7 +2004,7 @@ end
 
 function PLAT.test()
 	LASTERR = nil
-	local got = getItems("love", 0, 1)
+	local got = getItems("love", 0, 1, nil, true)
 	if #got == 0 then
 		sendChat("Heads up: a test search on " .. PLAT.label(PLAT.cur) .. " found nothing, so it may be down or block scripts. /search platform audio goes back.")
 		return false
@@ -1986,15 +2103,111 @@ function PLAT.remove(arg)
 	sendChat("Removed the platform " .. name .. ".")
 end
 
+function AUTH.afterChange()
+	AUTH.save()
+	for k in pairs(SL) do SL[k] = nil end
+end
+
+function AUTH.purge()
+	local removed = 0
+	for i = #Q.items, 1, -1 do
+		local e = Q.items[i]
+		if not e.album then
+			local all = true
+			for _, c in ipairs(e.cands) do
+				if not AUTH.hit(c) then all = false end
+			end
+			if all then
+				table.remove(Q.items, i)
+				removed = removed + 1
+			end
+		end
+	end
+	local skipped = false
+	if Q.cur and AUTH.hit(Q.cur.now or Q.cur.cands[1]) then
+		Q.cmdSkip("", LocalPlayer)
+		skipped = true
+	end
+	return removed, skipped
+end
+
+function AUTH.show()
+	if #AUTH.list == 0 then
+		sendChat("No blocked authors. /search author block <name> hides an author from every search and stops their audios from playing.")
+		return
+	end
+	local names = {}
+	for i, name in ipairs(AUTH.list) do
+		if i > 8 then break end
+		names[#names + 1] = name:sub(1, 20)
+	end
+	local more = #AUTH.list > 8 and (" and " .. (#AUTH.list - 8) .. " more") or ""
+	sendChat("Blocked authors (" .. #AUTH.list .. "): " .. table.concat(names, ", ") .. more .. ". /search author unblock <name> removes one.")
+end
+
+function AUTH.cmd(arg, who)
+	local s, a = arg:match("^(%a+)%s*(.*)$")
+	s = s and s:lower() or ""
+	a = trim(a or "")
+	if arg == "" or s == "list" or s == "show" then
+		AUTH.show()
+		return
+	end
+	if who ~= LocalPlayer then
+		sendChat("Only the boombox owner can change the blocked authors.")
+		return
+	end
+	if s == "block" or s == "add" or s == "ban" or s == "hide" then
+		if a == "" then
+			hint(who, "/search author block <author name>")
+			return
+		end
+		local ok, why = AUTH.add(a)
+		if not ok then
+			sendChat(why)
+			return
+		end
+		AUTH.afterChange()
+		local removed, skipped = AUTH.purge()
+		local extra = ""
+		if removed > 0 then extra = " Removed " .. removed .. " from the queue." end
+		if skipped then extra = extra .. " Skipping the one that was playing." end
+		sendChat("Blocked author: " .. a:sub(1, 30) .. ". Their audios won't show in searches or play any more." .. extra)
+	elseif s == "unblock" or s == "remove" or s == "delete" or s == "del" or s == "rm" then
+		if a == "" then
+			hint(who, "/search author unblock <author name or number>")
+			return
+		end
+		local name, why = AUTH.remove(a)
+		if not name then
+			sendChat(why == "many" and "That matches more than one blocked author - type more of the name." or "That author isn't on the blocked list. /search author list shows it.")
+			return
+		end
+		AUTH.afterChange()
+		sendChat("Unblocked " .. name:sub(1, 30) .. ". Their audios can show up and play again.")
+	elseif s == "clear" or s == "reset" then
+		local n = #AUTH.list
+		AUTH.list, AUTH.keys = {}, {}
+		AUTH.afterChange()
+		sendChat(n == 0 and "The blocked authors list was already empty." or ("Cleared the blocked authors list (" .. n .. " removed)."))
+	else
+		hint(who, "/search author block <name>  |  unblock <name>  |  list  |  clear")
+	end
+end
+
 function PLAT.cmd(rest, who)
 	who = who or LocalPlayer
 	rest = trim(rest)
 	local sub, arg = rest:match("^(%a+)%s*(.*)$")
 	sub = sub and sub:lower() or ""
 	arg = trim(arg or "")
+	if sub == "author" or sub == "authors" or sub == "creator" or sub == "artist" then
+		AUTH.cmd(arg, who)
+		return
+	end
 	if sub ~= "platform" and sub ~= "source" and sub ~= "site" and sub ~= "engine" then
 		if rest == "" then
-			hint(who, "/search <words>   |   /search platform [name]")
+			hint(who, "/search <words>   |   /search platform [name]   |   /search author block <name>")
 			return
 		end
 		doAudio("search " .. rest, who)
@@ -2536,6 +2749,19 @@ function Q.play(e, gen)
 		Q.items = {}
 		return false
 	end
+	if AUTH.any() then
+		local live = {}
+		for _, c in ipairs(e.cands) do
+			if not AUTH.hit(c) then live[#live + 1] = c end
+		end
+		if #live == 0 then
+			sendChat("Skipping " .. label(e.cands[1]) .. " - its author is blocked.")
+			if e.album then e.run.failed = e.run.failed + 1 end
+			Q.doneAlbum(e)
+			return false
+		end
+		e.cands = live
+	end
 	local started, mismatch = nil, nil
 	for i, c in ipairs(e.cands) do
 		if gen ~= playGen or gone then return false end
@@ -2626,6 +2852,17 @@ function Q.loop(gen)
 end
 
 function Q.add(e)
+	if not e.album and AUTH.any() then
+		local keep = {}
+		for _, c in ipairs(e.cands) do
+			if not AUTH.hit(c) then keep[#keep + 1] = c end
+		end
+		if #keep == 0 then
+			sendChat("That audio is from a blocked author, so I won't play it. /search author list shows who is blocked.")
+			return false
+		end
+		e.cands = keep
+	end
 	if #Q.items >= CONFIG.MaxQueue then
 		sendChat("The queue is full (" .. CONFIG.MaxQueue .. " audios).")
 		return false
@@ -3106,11 +3343,43 @@ do
 		"/search platform [name]",
 		"/search platform add <name> <url>",
 		"/search platform remove <name>",
+		"/search author block <name>",
+		"/search author unblock <name>",
+		"/search author list",
 		"/whitelist <player>",
 		"/blacklist <player>",
 		"/audio access everyone|friends|me",
 		"/audio strict on|off",
 	}
+
+	local G = {}
+	local S = { text = "", plat = "all", ftype = "any", genre = nil, gen = 0, rows = {}, seen = {}, nextPage = {}, doneP = {},
+		failP = {}, pending = 0, probeQ = {}, probeCount = 0, workers = 0, started = false, dirty = false, open = false, tab = "buttons", q = "" }
+	local T = {
+		bg = Color3.fromRGB(20, 20, 22),
+		panel = Color3.fromRGB(32, 32, 35),
+		btn = Color3.fromRGB(44, 44, 48),
+		btnOn = Color3.fromRGB(88, 88, 96),
+		line = Color3.fromRGB(78, 78, 84),
+		text = Color3.fromRGB(232, 232, 236),
+		dim = Color3.fromRGB(156, 156, 164),
+		red = Color3.fromRGB(205, 52, 52),
+		black = Color3.fromRGB(10, 10, 12),
+	}
+	local KCOL = {
+		sfx = Color3.fromRGB(196, 126, 44),
+		short = Color3.fromRGB(52, 150, 150),
+		song = Color3.fromRGB(64, 120, 206),
+		long = Color3.fromRGB(138, 92, 196),
+		none = Color3.fromRGB(100, 100, 106),
+	}
+	local KLAB = { sfx = "SFX", short = "SHORT", song = "SONG", long = "LONG" }
+	local UIS = nil
+	pcall(function() UIS = game:GetService("UserInputService") end)
+	G.PAGE = 20
+	G.CAP = 200
+	G.dragAt = -100
+	G.DEFAULTQ = { any = "music", sfx = "sfx", music = "music", song = "song", long = "1 hour" }
 
 	local function corner(obj, r)
 		pcall(function()
@@ -3140,76 +3409,584 @@ do
 
 	local function paint(btn, name, on)
 		btn.Text = name .. "\n" .. (on and "ON" or "OFF")
-		btn.BackgroundColor3 = on and Color3.fromRGB(46, 160, 90) or Color3.fromRGB(32, 34, 40)
+		btn.BackgroundColor3 = on and T.btnOn or T.btn
 	end
 
 	refresh = function()
 		if flyBtn then paint(flyBtn, "FLY", FLY.on) end
-		if hideBtn then paint(hideBtn, "HIDE", HIDE.on) end
+		if hideBtn then paint(hideBtn, "HIDE GUI", HIDE.on) end
 		if cmdBtn then paint(cmdBtn, "CMDS", panel ~= nil and panel.Visible == true) end
 	end
 
-	local function makeButton(parent, name, x, y, w, h)
-		local b = Instance.new("TextButton")
-		b.Name = name
-		b.Size = UDim2.new(0, w, 0, h)
-		b.Position = UDim2.new(0, x, 0, y)
-		b.BorderSizePixel = 0
-		b.AutoButtonColor = true
-		b.TextColor3 = Color3.fromRGB(255, 255, 255)
-		b.TextSize = 10
-		b.TextWrapped = true
-		pcall(function() b.Font = Enum.Font.GothamBold end)
+	function G.clamp(v, lo, hi) return math.max(lo, math.min(hi, v)) end
+
+	function G.view()
+		local x, y = 800, 400
+		pcall(function()
+			local cam = Workspace.CurrentCamera
+			local v = cam and cam.ViewportSize
+			if v and v.X and v.X > 0 and v.Y > 0 then x, y = v.X, v.Y end
+		end)
+		return x, y
+	end
+
+	function G.thumb(id)
+		return "rbxthumb://type=Asset&id=" .. id .. "&w=420&h=420"
+	end
+
+	function G.upgrade(obj, id)
+		task.spawn(function()
+			task.wait(2.5)
+			if gone or not obj.Parent or obj.IsLoaded == true then return end
+			local tex = nil
+			pcall(function()
+				local list = game:GetObjects("rbxassetid://" .. id)
+				local d = list and list[1]
+				if d and d:IsA("Decal") then tex = d.Texture end
+				if d then pcall(function() d:Destroy() end) end
+			end)
+			if type(tex) == "string" and tex ~= "" and obj.Parent then obj.Image = tex end
+		end)
+	end
+
+	function G.new(class, props, parent)
+		local o = Instance.new(class)
+		for k, v in pairs(props) do
+			pcall(function() o[k] = v end)
+		end
+		if parent then o.Parent = parent end
+		return o
+	end
+
+	function G.stroke(o, color, th)
+		pcall(function()
+			local s = Instance.new("UIStroke")
+			s.Color = color
+			s.Thickness = th or 1
+			pcall(function() s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border end)
+			s.Parent = o
+		end)
+	end
+
+	function G.btn(parent, name, text, x, y, w, h)
+		local b = G.new("TextButton", {
+			Name = name, Text = text, Size = UDim2.new(0, w, 0, h), Position = UDim2.new(0, x, 0, y),
+			BackgroundColor3 = T.btn, BorderSizePixel = 0, AutoButtonColor = true, TextColor3 = T.text,
+			TextSize = 11, TextWrapped = true, Font = Enum.Font.GothamMedium,
+		}, parent)
 		corner(b, 6)
-		b.Parent = parent
+		G.stroke(b, T.line, 1)
 		return b
 	end
 
-	local function buildPanel(parent)
-		panel = Instance.new("Frame")
-		panel.Name = "CommandsPanel"
-		panel.AnchorPoint = Vector2.new(1, 0)
-		panel.Position = UDim2.new(1, -8, 0.5, 22)
-		panel.Size = UDim2.new(0, 240, 0, 220)
-		panel.BackgroundColor3 = Color3.fromRGB(22, 24, 29)
-		panel.BorderSizePixel = 0
-		panel.Visible = false
-		corner(panel, 8)
-		panel.Parent = parent
-		local head = Instance.new("TextLabel")
-		head.Name = "Title"
-		head.BackgroundTransparency = 1
-		head.Position = UDim2.new(0, 8, 0, 4)
-		head.Size = UDim2.new(0, 150, 0, 18)
-		head.TextXAlignment = Enum.TextXAlignment.Left
-		head.TextColor3 = Color3.fromRGB(220, 224, 232)
-		head.TextSize = 11
-		pcall(function() head.Font = Enum.Font.GothamBold end)
-		head.Text = "Commands - tap to copy"
-		head.Parent = panel
-		local all = makeButton(panel, "CopyAllButton", 162, 4, 70, 18)
-		all.BackgroundColor3 = Color3.fromRGB(52, 90, 160)
-		all.Text = "COPY ALL"
+	function G.label(parent, name, text, x, y, w, h, size, color, align)
+		return G.new("TextLabel", {
+			Name = name, Text = text, Position = UDim2.new(0, x, 0, y), Size = UDim2.new(0, w, 0, h),
+			BackgroundTransparency = 1, TextColor3 = color or T.text, TextSize = size or 11, Font = Enum.Font.GothamMedium,
+			TextXAlignment = align or Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+		}, parent)
+	end
+
+	function G.box(parent, x, y, w, h, color, trans, r)
+		local f = G.new("Frame", {
+			Position = UDim2.new(0, x, 0, y), Size = UDim2.new(0, w, 0, h), BackgroundColor3 = color,
+			BackgroundTransparency = trans or 0, BorderSizePixel = 0,
+		}, parent)
+		if r then corner(f, r) end
+		return f
+	end
+
+	function G.holder(parent, name, x, y, w, h)
+		return G.new("Frame", {
+			Name = name, Position = UDim2.new(0, x, 0, y), Size = UDim2.new(0, w, 0, h), BackgroundTransparency = 1,
+		}, parent)
+	end
+
+	function G.iconButtons(parent, x, y)
+		local f = G.box(parent, x, y, 16, 11, T.text, 1, 3)
+		f.Name = "IconButtons"
+		G.stroke(f, T.text, 1.5)
+		G.box(f, 4, 4, 8, 2, T.text, 0, 1)
+		return f
+	end
+
+	function G.iconSearch(parent, x, y)
+		local h = G.holder(parent, "IconSearch", x, y, 18, 18)
+		local ring = G.box(h, 1, 1, 12, 12, T.text, 1, 6)
+		G.stroke(ring, T.text, 2)
+		local handle = G.box(h, 12, 10, 2, 7, T.text, 0, 1)
+		handle.Rotation = -45
+		return h
+	end
+
+	function G.iconFilter(parent, x, y)
+		local h = G.holder(parent, "IconFilter", x, y, 18, 14)
+		G.box(h, 1, 2, 16, 2, T.text, 0, 1)
+		G.box(h, 4, 6, 10, 2, T.text, 0, 1)
+		G.box(h, 7, 10, 4, 2, T.text, 0, 1)
+		return h
+	end
+
+	function G.drag(handle, target)
+		local st = nil
+		handle.InputBegan:Connect(function(i)
+			local t = i.UserInputType
+			if t ~= Enum.UserInputType.MouseButton1 and t ~= Enum.UserInputType.Touch then return end
+			local ap = target.AbsolutePosition
+			if not ap then return end
+			st = { input = i, sx = i.Position.X, sy = i.Position.Y, bx = ap.X, by = ap.Y, moved = false }
+		end)
+		if not UIS then return end
+		track(UIS.InputChanged:Connect(function(i)
+			if not st then return end
+			local ut = i.UserInputType
+			if i ~= st.input and ut ~= Enum.UserInputType.MouseMovement and ut ~= Enum.UserInputType.Touch then return end
+			local dx, dy = i.Position.X - st.sx, i.Position.Y - st.sy
+			if not st.moved and math.abs(dx) + math.abs(dy) < 6 then return end
+			st.moved = true
+			G.dragAt = os.clock()
+			local vx, vy = G.view()
+			local sz = target.AbsoluteSize
+			local nx = G.clamp(st.bx + dx, 0, math.max(0, vx - sz.X))
+			local ny = G.clamp(st.by + dy, 0, math.max(0, vy - sz.Y))
+			target.Position = UDim2.new(0, nx, 0, ny)
+		end))
+		track(UIS.InputEnded:Connect(function(i)
+			local ut = i.UserInputType
+			if st and (i == st.input or ut == Enum.UserInputType.MouseButton1 or ut == Enum.UserInputType.Touch) then
+				if st.moved then G.dragAt = os.clock() end
+				st = nil
+			end
+		end))
+	end
+
+	function G.hint(text)
+		if G.hintLabel then G.hintLabel.Text = text end
+	end
+
+	function G.status(text)
+		if G.statusLabel then G.statusLabel.Text = text end
+	end
+
+	function G.run(text)
+		if UI.run then UI.run(text) end
+		G.hint("Sent: " .. text)
+	end
+
+	function G.showCommands(on)
+		if not panel then return end
+		panel.Visible = on
+		if G.grid then G.grid.Visible = not on end
+		refresh()
+	end
+
+	function G.showTab(name)
+		S.tab = name
+		if G.pages then
+			G.pages.buttons.Visible = (name == "buttons")
+			G.pages.search.Visible = (name == "search")
+		end
+		if G.tabs then
+			G.tabs.buttons.BackgroundColor3 = name == "buttons" and T.btnOn or T.btn
+			G.tabs.search.BackgroundColor3 = name == "search" and T.btnOn or T.btn
+		end
+		if name == "search" and not S.started then G.search() end
+	end
+
+	function G.setOpen(on)
+		S.open = on
+		if G.window then G.window.Visible = on end
+		if G.toggle then G.toggle.Visible = not on end
+	end
+
+	function G.platforms()
+		if S.plat ~= "all" and (S.plat == "audio" or S.plat == "catalog" or PLAT.custom[S.plat]) then return { S.plat } end
+		local out = { "audio", "catalog" }
+		local extra = {}
+		for n in pairs(PLAT.custom) do extra[#extra + 1] = n end
+		table.sort(extra)
+		for _, n in ipairs(extra) do out[#out + 1] = n end
+		return out
+	end
+
+	function G.query()
+		local parts = {}
+		local text = trim(S.text)
+		if text ~= "" then parts[1] = text end
+		if S.genre then parts[#parts + 1] = S.genre end
+		if #parts > 0 then return table.concat(parts, " ") end
+		return G.DEFAULTQ[S.ftype] or "music"
+	end
+
+	function G.typeOk(it)
+		local f = S.ftype
+		if f == "any" then return "yes" end
+		if f == "music" then
+			local k = K.of(it)
+			if k then return k == "sfx" and "no" or "yes" end
+			if K.has(it, K.sfx) then return "no" end
+			return "maybe"
+		end
+		return K.match(it, f)
+	end
+
+	function G.filterText()
+		local blocked = #AUTH.list > 0 and (" | Blocked: " .. #AUTH.list) or ""
+		return "Platform: " .. S.plat .. " | Type: " .. S.ftype .. " | Genre: " .. (S.genre or "any") .. blocked
+	end
+
+	function G.paintRow(row)
+		local k, d = K.of(row.it)
+		local tl = row.frame:FindFirstChild("Type")
+		local dl = row.frame:FindFirstChild("Dur")
+		if tl then
+			tl.Text = k and KLAB[k] or (row.probed and "?" or "...")
+			tl.BackgroundColor3 = KCOL[k or "none"]
+		end
+		if dl then dl.Text = d and K.fmt(d) or (row.probed and "--:--" or "...") end
+	end
+
+	function G.layout()
+		if not G.results then return end
+		local y = 0
+		for _, row in ipairs(S.rows) do
+			row.frame.Position = UDim2.new(0, 0, 0, y)
+			y = y + 50
+		end
+		local more = G.moreBtn
+		more.Position = UDim2.new(0, 0, 0, y)
+		more.Visible = S.started and #S.rows > 0
+		local left = false
+		for _, p in ipairs(G.platforms()) do
+			if not S.doneP[p] then left = true end
+		end
+		more.Text = (left and #S.rows < G.CAP) and "LOAD MORE" or "NO MORE RESULTS"
+		G.results.CanvasSize = UDim2.new(0, 0, 0, y + 34)
+	end
+
+	function G.dropRow(row)
+		for i, r in ipairs(S.rows) do
+			if r == row then
+				table.remove(S.rows, i)
+				break
+			end
+		end
+		pcall(function() row.frame:Destroy() end)
+		G.layout()
+	end
+
+	function G.probeNext()
+		while S.workers < 3 and #S.probeQ > 0 do
+			local row = table.remove(S.probeQ, 1)
+			S.workers = S.workers + 1
+			task.spawn(function()
+				pcall(K.probe, row.it.id)
+				S.workers = S.workers - 1
+				if not gone and row.gen == S.gen and row.frame.Parent then
+					row.probed = true
+					G.paintRow(row)
+					if G.typeOk(row.it) == "no" then G.dropRow(row) end
+				end
+				G.probeNext()
+			end)
+		end
+	end
+
+	function G.queue(it)
+		if not findBoombox() then
+			G.status("I need boombox.")
+			note("I need boombox.")
+			return
+		end
+		local item = { id = it.id, name = it.name, author = it.author, dur = it.dur, sub = it.sub, tags = it.tags }
+		if Q.add({ cands = { item }, who = LocalPlayer }) then G.status("Queued: " .. label(item)) end
+	end
+
+	function G.addRow(it, plat)
+		local rowW = G.pageW - 10
+		local nameW = rowW - 130
+		local f = G.new("Frame", {
+			Name = "Row_" .. it.id, Size = UDim2.new(0, rowW, 0, 46), BackgroundColor3 = T.panel,
+			BackgroundTransparency = 0.1, BorderSizePixel = 0,
+		}, G.results)
+		corner(f, 6)
+		local tl = G.label(f, "Type", "", 6, 5, 40, 16, 9, T.text, Enum.TextXAlignment.Center)
+		tl.BackgroundTransparency = 0
+		tl.Font = Enum.Font.GothamBold
+		corner(tl, 4)
+		G.label(f, "Dur", "", 6, 25, 40, 14, 10, T.dim, Enum.TextXAlignment.Center)
+		local nm = it.name ~= "" and it.name or ("audio " .. it.id)
+		G.label(f, "Name", nm, 52, 4, nameW, 18, 12, T.text)
+		local by = it.author ~= "" and (it.author .. "  -  ") or ""
+		G.label(f, "Meta", by .. plat .. "  -  " .. it.id, 52, 24, nameW, 14, 10, T.dim)
+		local play = G.btn(f, "PlayButton", "PLAY", rowW - 74, 9, 38, 28)
+		local cp = G.btn(f, "CopyButton", "ID", rowW - 34, 9, 28, 28)
+		play.TextSize = 10
+		cp.TextSize = 10
+		play.Activated:Connect(function() G.queue(it) end)
+		cp.Activated:Connect(function() flash(cp, copyText(tostring(it.id)) and "OK" or "NO") end)
+		local row = { it = it, plat = plat, frame = f, probed = false, gen = S.gen }
+		S.rows[#S.rows + 1] = row
+		G.paintRow(row)
+		if not K.of(it) then
+			if S.probeCount < CONFIG.GuiProbeMax then
+				S.probeCount = S.probeCount + 1
+				S.probeQ[#S.probeQ + 1] = row
+				G.probeNext()
+			else
+				row.probed = true
+				G.paintRow(row)
+			end
+		end
+	end
+
+	function G.progress()
+		local n = #S.rows
+		local text = n .. " result" .. (n == 1 and "" or "s")
+		if S.pending > 0 then
+			text = text .. " so far - searching..."
+		else
+			local bad = {}
+			for p in pairs(S.failP) do bad[#bad + 1] = p end
+			table.sort(bad)
+			if n == 0 then text = "No results" end
+			if #bad > 0 then text = text .. " - no answer from " .. table.concat(bad, ", ") end
+			text = text .. "  |  " .. G.filterText()
+		end
+		G.status(text)
+	end
+
+	function G.loadPlat(gen, plat, q)
+		local shown, tries = 0, 0
+		while tries < 3 and shown < 8 and not S.doneP[plat] do
+			tries = tries + 1
+			local page = S.nextPage[plat] or 0
+			local ok, got, _, hid = pcall(getItems, q, page * G.PAGE, G.PAGE, plat)
+			if not ok or type(got) ~= "table" then got, hid = {}, 0 end
+			hid = hid or 0
+			if gen ~= S.gen or gone then return end
+			S.nextPage[plat] = page + 1
+			if #got + hid < G.PAGE then S.doneP[plat] = true end
+			if #got + hid == 0 and page == 0 then S.failP[plat] = true end
+			for i, e in ipairs(got) do
+				local it = e.item
+				if it and it.id and not S.seen[it.id] and #S.rows < G.CAP and G.typeOk(it) ~= "no" then
+					S.seen[it.id] = true
+					G.addRow(it, plat)
+					shown = shown + 1
+					if i % 6 == 0 then
+						G.layout()
+						task.wait()
+						if gen ~= S.gen or gone then return end
+					end
+				end
+			end
+			G.layout()
+			G.progress()
+		end
+	end
+
+	function G.launch(plats, gen)
+		S.pending = #plats
+		for _, plat in ipairs(plats) do
+			task.spawn(function()
+				pcall(G.loadPlat, gen, plat, S.q)
+				if gen ~= S.gen or gone then return end
+				S.pending = S.pending - 1
+				G.layout()
+				G.progress()
+			end)
+		end
+	end
+
+	function G.search()
+		if G.input then S.text = G.input.Text end
+		S.gen = S.gen + 1
+		S.started = true
+		for _, row in ipairs(S.rows) do pcall(function() row.frame:Destroy() end) end
+		S.rows, S.seen, S.nextPage, S.doneP, S.failP, S.probeQ = {}, {}, {}, {}, {}, {}
+		S.probeCount = 0
+		S.q = G.query()
+		G.layout()
+		local plats = G.platforms()
+		G.status("Searching " .. #plats .. " platform" .. (#plats == 1 and "" or "s") .. "...")
+		G.launch(plats, S.gen)
+	end
+
+	function G.more()
+		if S.pending > 0 or #S.rows >= G.CAP then return end
+		local plats = {}
+		for _, p in ipairs(G.platforms()) do
+			if not S.doneP[p] then plats[#plats + 1] = p end
+		end
+		if #plats == 0 then return end
+		G.status("Loading more...")
+		G.launch(plats, S.gen)
+	end
+
+	function G.chips(parent, y, items, isOn, onPick, prefix)
+		local x, rowH, maxW = 6, 24, G.pageW - 14
+		for _, item in ipairs(items) do
+			local w = #item.label * 6 + 16
+			if x + w > maxW then
+				x = 6
+				y = y + rowH
+			end
+			local b = G.btn(parent, prefix .. item.key, item.label, x, y, w, 20)
+			b.TextSize = 10
+			b.BackgroundColor3 = isOn(item.key) and T.btnOn or T.btn
+			b.Activated:Connect(function()
+				onPick(item.key)
+				for _, c in ipairs(parent:GetChildren()) do
+					if c.Name:sub(1, #prefix) == prefix then
+						c.BackgroundColor3 = isOn(c.Name:sub(#prefix + 1)) and T.btnOn or T.btn
+					end
+				end
+			end)
+			x = x + w + 4
+		end
+		return y + rowH
+	end
+
+	function G.paintFilter()
+		if not G.filterBtn then return end
+		local active = S.plat ~= "all" or S.ftype ~= "any" or S.genre ~= nil
+		G.filterBtn.BackgroundColor3 = active and T.btnOn or T.btn
+	end
+
+	function G.dropBlocked()
+		for i = #S.rows, 1, -1 do
+			if AUTH.hit(S.rows[i].it) then
+				pcall(function() S.rows[i].frame:Destroy() end)
+				table.remove(S.rows, i)
+			end
+		end
+		G.layout()
+	end
+
+	function G.blockAuthor(text)
+		local ok, why = AUTH.add(text)
+		if not ok then
+			G.status(why)
+			return
+		end
+		AUTH.afterChange()
+		AUTH.purge()
+		G.dropBlocked()
+		G.buildFilter()
+		G.paintFilter()
+		G.status("Blocked author: " .. clean(text):sub(1, 30))
+	end
+
+	function G.unblockAuthor(name)
+		if AUTH.remove(name) then
+			AUTH.afterChange()
+			S.dirty = true
+			G.buildFilter()
+			G.paintFilter()
+			G.status("Unblocked " .. name:sub(1, 30) .. " - tap APPLY to search again.")
+		end
+	end
+
+	function G.buildFilter()
+		local fp = G.filterPanel
+		for _, c in ipairs(fp:GetChildren()) do
+			if c:IsA("TextButton") or c:IsA("TextLabel") or c:IsA("TextBox") then c:Destroy() end
+		end
+		local apply = G.btn(fp, "ApplyButton", "APPLY", 6, 6, 70, 22)
+		local reset = G.btn(fp, "ResetButton", "RESET", 80, 6, 60, 22)
+		apply.Activated:Connect(function() G.closeFilter(true) end)
+		reset.Activated:Connect(function()
+			S.plat, S.ftype, S.genre, S.dirty = "all", "any", nil, true
+			G.buildFilter()
+			G.paintFilter()
+		end)
+		local y = 34
+		G.label(fp, "PlatformTitle", "Platform", 8, y, 120, 14, 10, T.dim)
+		local plats = { { key = "all", label = "All" }, { key = "audio", label = "Roblox audio" }, { key = "catalog", label = "Catalog" } }
+		local extra = {}
+		for n in pairs(PLAT.custom) do extra[#extra + 1] = n end
+		table.sort(extra)
+		for _, n in ipairs(extra) do plats[#plats + 1] = { key = n, label = n } end
+		y = G.chips(fp, y + 16, plats, function(k) return S.plat == k end, function(k)
+			S.plat, S.dirty = k, true
+			G.paintFilter()
+		end, "Plat_")
+		G.label(fp, "TypeTitle", "Type", 8, y + 4, 120, 14, 10, T.dim)
+		local types = { { key = "any", label = "Any" }, { key = "sfx", label = "SFX" }, { key = "music", label = "Music" },
+			{ key = "song", label = "Song" }, { key = "long", label = "Long" } }
+		y = G.chips(fp, y + 20, types, function(k) return S.ftype == k end, function(k)
+			S.ftype, S.dirty = k, true
+			G.paintFilter()
+		end, "Type_")
+		G.label(fp, "AuthorTitle", "Blocked authors (tap one to unblock)", 8, y + 4, G.pageW - 16, 14, 10, T.dim)
+		y = y + 22
+		local ab = G.new("TextBox", {
+			Name = "AuthorBox", Position = UDim2.new(0, 6, 0, y), Size = UDim2.new(0, G.pageW - 96, 0, 22), BackgroundColor3 = T.btn,
+			BorderSizePixel = 0, Text = "", PlaceholderText = "Author to block...", PlaceholderColor3 = T.dim, TextColor3 = T.text,
+			TextSize = 11, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, ClearTextOnFocus = false,
+			ClipsDescendants = true,
+		}, fp)
+		corner(ab, 6)
+		G.stroke(ab, T.line, 1)
+		local blockBtn = G.btn(fp, "AuthorAdd", "BLOCK", G.pageW - 86, y, 64, 22)
+		blockBtn.TextSize = 10
+		blockBtn.Activated:Connect(function() G.blockAuthor(ab.Text) end)
+		ab.FocusLost:Connect(function(enter)
+			if enter and trim(ab.Text) ~= "" then G.blockAuthor(ab.Text) end
+		end)
+		y = y + 28
+		if #AUTH.list > 0 then
+			local blocked = {}
+			for _, name in ipairs(AUTH.list) do blocked[#blocked + 1] = { key = name, label = name:sub(1, 18) .. "  x" } end
+			y = G.chips(fp, y, blocked, function() return true end, function(k) G.unblockAuthor(k) end, "Author_")
+		end
+		G.label(fp, "GenreTitle", "Genre", 8, y + 4, 120, 14, 10, T.dim)
+		local genres = { { key = "any", label = "Any" } }
+		for _, g in ipairs(GENRES) do genres[#genres + 1] = { key = g, label = g } end
+		y = G.chips(fp, y + 20, genres, function(k) return (S.genre or "any") == k end, function(k)
+			S.genre = (k ~= "any") and k or nil
+			S.dirty = true
+			G.paintFilter()
+		end, "Genre_")
+		fp.CanvasSize = UDim2.new(0, 0, 0, y + 10)
+	end
+
+	function G.openFilter()
+		G.buildFilter()
+		G.filterPanel.Visible = true
+	end
+
+	function G.closeFilter(run)
+		G.filterPanel.Visible = false
+		if run and S.dirty then
+			S.dirty = false
+			G.search()
+		end
+	end
+
+	function G.buildPanel(parent)
+		panel = G.new("Frame", { Name = "CommandsPanel", Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, Visible = false }, parent)
+		G.label(panel, "Title", "Commands - tap one to copy", 0, 0, G.pageW - 140, 22, 11, T.text)
+		local all = G.btn(panel, "CopyAllButton", "COPY ALL", G.pageW - 136, 0, 80, 22)
+		local back = G.btn(panel, "BackButton", "BACK", G.pageW - 52, 0, 52, 22)
+		all.TextSize = 10
+		back.TextSize = 10
 		all.Activated:Connect(function()
 			flash(all, copyText(table.concat(CMD_ROWS, "\n")) and "Copied!" or "Can't copy")
 		end)
-		local list = Instance.new("ScrollingFrame")
-		list.Name = "List"
-		list.BackgroundTransparency = 1
-		list.BorderSizePixel = 0
-		list.Position = UDim2.new(0, 4, 0, 26)
-		list.Size = UDim2.new(1, -8, 1, -30)
-		list.ScrollBarThickness = 3
-		list.Parent = panel
+		back.Activated:Connect(function() G.showCommands(false) end)
+		local list = G.new("ScrollingFrame", {
+			Name = "List", BackgroundTransparency = 1, BorderSizePixel = 0, Position = UDim2.new(0, 0, 0, 26),
+			Size = UDim2.new(1, 0, 1, -26), ScrollBarThickness = 4,
+		}, panel)
 		local y = 0
 		for i, text in ipairs(CMD_ROWS) do
-			local lines = math.max(1, math.ceil(#text / 36))
-			local h = lines * 12 + 8
-			local b = makeButton(list, "Cmd" .. i, 0, y, 220, h)
-			b.Size = UDim2.new(1, -6, 0, h)
-			b.BackgroundColor3 = Color3.fromRGB(34, 37, 45)
+			local lines = math.max(1, math.ceil(#text / 44))
+			local h = lines * 13 + 9
+			local b = G.btn(list, "Cmd" .. i, text, 0, y, G.pageW - 10, h)
 			b.TextXAlignment = Enum.TextXAlignment.Left
-			b.Text = text
+			b.TextSize = 10
 			b.Activated:Connect(function()
 				flash(b, copyText(text) and "Copied!" or "Can't copy")
 			end)
@@ -3218,28 +3995,175 @@ do
 		list.CanvasSize = UDim2.new(0, 0, 0, y)
 	end
 
-	pcall(function()
-		gui = Instance.new("ScreenGui")
-		gui.Name = "BoomboxToggles"
-		gui.ResetOnSpawn = false
-		gui.DisplayOrder = 50
-		local holder = Instance.new("Frame")
-		holder.Name = "Holder"
-		holder.BackgroundTransparency = 1
-		holder.AnchorPoint = Vector2.new(1, 0.5)
-		holder.Position = UDim2.new(1, -8, 0.5, 0)
-		holder.Size = UDim2.new(0, 134, 0, 30)
-		holder.Parent = gui
-		flyBtn = makeButton(holder, "FlyButton", 0, 0, 42, 30)
-		hideBtn = makeButton(holder, "HideGuiButton", 46, 0, 42, 30)
-		cmdBtn = makeButton(holder, "CmdsButton", 92, 0, 42, 30)
-		buildPanel(gui)
+	function G.buildButtons(bp)
+		local grid = G.new("Frame", { Name = "ButtonGrid", Size = UDim2.new(1, 0, 0, 124), BackgroundTransparency = 1 }, bp)
+		G.grid = grid
+		local cols, gap = 3, 6
+		local cw = math.floor((G.pageW - gap * (cols - 1)) / cols)
+		local function cell(i, name, text)
+			local col, row = (i - 1) % cols, math.floor((i - 1) / cols)
+			return G.btn(grid, name, text, col * (cw + gap), row * 40, cw, 34)
+		end
+		flyBtn = cell(1, "FlyButton", "FLY")
+		hideBtn = cell(2, "HideGuiButton", "HIDE GUI")
+		cmdBtn = cell(3, "CmdsButton", "CMDS")
+		local acts = {
+			{ "SkipButton", "SKIP", "/skip" },
+			{ "StopButton", "STOP", "/play stop" },
+			{ "QueueButton", "QUEUE", "/queue" },
+			{ "VolDownButton", "VOL -", "/volume down" },
+			{ "VolUpButton", "VOL +", "/volume up" },
+			{ "RandomButton", "RANDOM", "/play random" },
+		}
+		for i, a in ipairs(acts) do
+			local b = cell(i + 3, a[1], a[2])
+			b.Activated:Connect(function() G.run(a[3]) end)
+		end
 		flyBtn.Activated:Connect(function() setFly(not FLY.on) end)
 		hideBtn.Activated:Connect(function() setHide(not HIDE.on) end)
-		cmdBtn.Activated:Connect(function()
-			panel.Visible = not panel.Visible
-			refresh()
+		cmdBtn.Activated:Connect(function() G.showCommands(not (panel and panel.Visible)) end)
+		G.hintLabel = G.label(bp, "HintLabel", "Drag the title bar to move this window.", 0, 128, G.pageW, 16, 10, T.dim)
+		G.buildPanel(bp)
+	end
+
+	function G.buildSearch(sp)
+		local pw = G.pageW
+		local box = G.new("TextBox", {
+			Name = "SearchBox", Position = UDim2.new(0, 0, 0, 0), Size = UDim2.new(0, pw - 76, 0, 28), BackgroundColor3 = T.btn,
+			BorderSizePixel = 0, Text = "", PlaceholderText = "Search audio...", PlaceholderColor3 = T.dim, TextColor3 = T.text,
+			TextSize = 12, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, ClearTextOnFocus = false,
+			ClipsDescendants = true,
+		}, sp)
+		corner(box, 6)
+		G.stroke(box, T.line, 1)
+		pcall(function()
+			local pad = Instance.new("UIPadding")
+			pad.PaddingLeft = UDim.new(0, 8)
+			pad.Parent = box
 		end)
+		G.input = box
+		local go = G.btn(sp, "SearchGo", "", pw - 72, 0, 34, 28)
+		G.iconSearch(go, 8, 5)
+		local fb = G.btn(sp, "FilterButton", "", pw - 34, 0, 34, 28)
+		G.iconFilter(fb, 8, 7)
+		G.filterBtn = fb
+		G.statusLabel = G.label(sp, "Status", "", 0, 31, pw, 14, 10, T.dim)
+		local results = G.new("ScrollingFrame", {
+			Name = "Results", Position = UDim2.new(0, 0, 0, 48), Size = UDim2.new(0, pw, 0, G.pageH - 48),
+			BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 4,
+		}, sp)
+		G.results = results
+		G.moreBtn = G.btn(results, "MoreButton", "LOAD MORE", 0, 0, pw - 10, 28)
+		G.moreBtn.Visible = false
+		G.moreBtn.Activated:Connect(function() G.more() end)
+		pcall(function()
+			results:GetPropertyChangedSignal("CanvasPosition"):Connect(function()
+				local pos, win, cv = results.CanvasPosition.Y, results.AbsoluteWindowSize.Y, results.CanvasSize.Y.Offset
+				if cv > 0 and pos + win >= cv - 40 then G.more() end
+			end)
+		end)
+		local fp = G.new("ScrollingFrame", {
+			Name = "FilterPanel", Position = UDim2.new(0, 0, 0, 32), Size = UDim2.new(0, pw, 0, G.pageH - 32),
+			BackgroundColor3 = Color3.fromRGB(18, 18, 20), BackgroundTransparency = 0.02, BorderSizePixel = 0,
+			ScrollBarThickness = 4, Visible = false, ZIndex = 8,
+		}, sp)
+		corner(fp, 8)
+		G.stroke(fp, T.line, 1)
+		G.filterPanel = fp
+		go.Activated:Connect(function()
+			G.closeFilter(false)
+			G.search()
+		end)
+		fb.Activated:Connect(function()
+			if fp.Visible then G.closeFilter(true) else G.openFilter() end
+		end)
+		box.FocusLost:Connect(function(enter)
+			if enter then
+				G.closeFilter(false)
+				G.search()
+			end
+		end)
+	end
+
+	function G.build()
+		local vx, vy = G.view()
+		local W = G.clamp(vx - 20, 250, 350)
+		local H = G.clamp(vy - 20, 200, 310)
+		G.pageW, G.pageH = W - 12, H - 72
+		gui = G.new("ScreenGui", { Name = "BoomboxToggles", ResetOnSpawn = false, DisplayOrder = 50, IgnoreGuiInset = true,
+			ZIndexBehavior = Enum.ZIndexBehavior.Sibling })
+		local win = G.new("Frame", {
+			Name = "Window", Position = UDim2.new(0, vx - W - 8, 0, math.floor((vy - H) / 2)), Size = UDim2.new(0, W, 0, H),
+			BackgroundColor3 = T.bg, BorderSizePixel = 0, ClipsDescendants = true, Visible = false,
+		}, gui)
+		corner(win, 10)
+		G.stroke(win, T.line, 1)
+		G.window = win
+		local bg = G.new("ImageLabel", {
+			Name = "Background", Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, Image = G.thumb(CONFIG.BackgroundDecal),
+			ScaleType = Enum.ScaleType.Crop, ImageTransparency = 0.2, ZIndex = 1,
+		}, win)
+		G.upgrade(bg, CONFIG.BackgroundDecal)
+		G.new("Frame", {
+			Name = "Dim", Size = UDim2.new(1, 0, 1, 0), BackgroundColor3 = T.black, BackgroundTransparency = 0.4,
+			BorderSizePixel = 0, ZIndex = 2,
+		}, win)
+		local bar = G.new("Frame", {
+			Name = "TitleBar", Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = T.black, BackgroundTransparency = 0.15,
+			BorderSizePixel = 0, ZIndex = 3,
+		}, win)
+		local ico = G.new("ImageLabel", {
+			Name = "Icon", Position = UDim2.new(0, 6, 0, 4), Size = UDim2.new(0, 22, 0, 22), BackgroundTransparency = 1,
+			Image = G.thumb(CONFIG.ToggleDecal),
+		}, bar)
+		G.upgrade(ico, CONFIG.ToggleDecal)
+		G.label(bar, "Title", "BOOMBOX", 34, 0, W - 80, 30, 12, T.text).Font = Enum.Font.GothamBold
+		local close = G.btn(bar, "CloseButton", "X", W - 38, 4, 32, 22)
+		close.BackgroundColor3 = T.red
+		close.Font = Enum.Font.GothamBold
+		close.Activated:Connect(function() G.setOpen(false) end)
+		local tabs = G.new("Frame", {
+			Name = "Tabs", Position = UDim2.new(0, 0, 0, 30), Size = UDim2.new(1, 0, 0, 32), BackgroundColor3 = T.black,
+			BackgroundTransparency = 0.25, BorderSizePixel = 0, ZIndex = 3,
+		}, win)
+		local tb = G.btn(tabs, "TabButtons", "", 6, 4, 108, 24)
+		G.iconButtons(tb, 8, 6)
+		G.label(tb, "Label", "Buttons", 30, 0, 74, 24, 11, T.text)
+		local ts = G.btn(tabs, "TabSearch", "", 118, 4, 38, 24)
+		G.iconSearch(ts, 10, 3)
+		G.tabs = { buttons = tb, search = ts }
+		local function page(name, vis)
+			return G.new("Frame", {
+				Name = name, Position = UDim2.new(0, 6, 0, 66), Size = UDim2.new(0, G.pageW, 0, G.pageH),
+				BackgroundTransparency = 1, ZIndex = 3, Visible = vis,
+			}, win)
+		end
+		local bp, sp = page("ButtonsPage", true), page("SearchPage", false)
+		G.pages = { buttons = bp, search = sp }
+		G.buildButtons(bp)
+		G.buildSearch(sp)
+		tb.Activated:Connect(function() G.showTab("buttons") end)
+		ts.Activated:Connect(function() G.showTab("search") end)
+		G.drag(bar, win)
+		local tg = G.new("ImageButton", {
+			Name = "ToggleButton", Position = UDim2.new(0, vx - 56, 0, math.floor(vy / 2 - 23)), Size = UDim2.new(0, 46, 0, 46),
+			BackgroundColor3 = T.btn, BorderSizePixel = 0, Image = G.thumb(CONFIG.ToggleDecal), ScaleType = Enum.ScaleType.Fit,
+			AutoButtonColor = true, ZIndex = 5, Visible = true,
+		}, gui)
+		corner(tg, 12)
+		G.stroke(tg, T.line, 1)
+		G.upgrade(tg, CONFIG.ToggleDecal)
+		G.toggle = tg
+		G.drag(tg, tg)
+		tg.Activated:Connect(function()
+			if os.clock() - G.dragAt < 0.3 then return end
+			G.setOpen(true)
+		end)
+		G.showTab("buttons")
+	end
+
+	pcall(function()
+		G.build()
 		local hosts = {}
 		pcall(function()
 			if gethui then hosts[#hosts + 1] = gethui() end
@@ -3409,6 +4333,16 @@ local HANDLERS = {
 	blacklist = function(r, w) setAccessFor("black", r, w) end,
 }
 
+UI.run = function(text)
+	local cmd, rest = trim(text):match("^/(%a+)%s*(.*)$")
+	local handler = cmd and HANDLERS[cmd:lower()]
+	if not handler then return end
+	task.spawn(function()
+		local ok, err = pcall(handler, rest, LocalPlayer)
+		if not ok then problem("Boombox script error: " .. tostring(err):sub(1, 150)) end
+	end)
+end
+
 local seenCmd = {}
 local lastCmdAt = {}
 local friendCache = {}
@@ -3498,4 +4432,4 @@ env.__BoomboxCleanup = function()
 end
 
 banner((registered and "Boombox commands ready: /play, /skip, /queue, /audio, /album and /volume (type /cmds for the list)" or "Boombox commands ready (old chat mode): /play, /skip, /queue, /audio, /album and /volume (type /cmds for the list)")
-	.. ". Who can use them: " .. CONFIG.Access, 40, 120, 60, 8)
+	.. ". Who can use them: " .. CONFIG.Access .. ". Tap the boombox button on the right to open the GUI.", 40, 120, 60, 8)
