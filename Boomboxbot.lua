@@ -35,6 +35,9 @@ local CONFIG = {
 	ToggleDecal = 489802119,
 	GuiProbeMax = 60,
 	BackgroundDecal = 5252447904,
+	CreditsDecal = 74448039412334,
+	CreditsBy = "Sofi",
+	CreditsDiscord = "sofiakira",
 }
 
 local NONE_MSG = "audio may have been removed/banned"
@@ -54,6 +57,24 @@ local function clean(s)
 	s = tostring(s or "")
 	s = s:gsub("%c+", " "):gsub("%s+", " ")
 	return trim(s)
+end
+
+local function sid(v)
+	local n = tonumber(v)
+	if not n then return tostring(v) end
+	return string.format("%.0f", n)
+end
+
+local function idOf(v)
+	if type(v) == "number" then
+		if v >= 1000 and v < 9007199254740992 and v == math.floor(v) then return v end
+		return nil
+	end
+	if type(v) == "string" then
+		local d = v:match("^%s*(%d+)%s*$") or v:match("rbxassetid://(%d+)") or v:match("library/(%d+)")
+		if d and #d >= 4 and #d <= 16 then return tonumber(d) end
+	end
+	return nil
 end
 
 local function banner(text, r, g, b, secs)
@@ -235,10 +256,11 @@ local httpReq = (syn and syn.request) or (http and http.request) or http_request
 	or (fluxus and fluxus.request)
 local LASTERR = nil
 
-local function httpGet(url)
+local function httpGet(url, page)
 	task.wait()
 	if httpReq then
-		local ok, res = pcall(httpReq, { Url = url, Method = "GET", Headers = { Accept = "application/json" } })
+		local accept = page and "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.9,*/*;q=0.8" or "application/json"
+		local ok, res = pcall(httpReq, { Url = url, Method = "GET", Headers = { Accept = accept } })
 		if ok and type(res) == "table" then
 			local code = res.StatusCode or res.Status
 			if type(res.Body) == "string" and res.Body ~= "" and (code == nil or code == 200) then
@@ -305,7 +327,8 @@ local function collect(node, out, depth)
 	if type(node) ~= "table" or depth > 7 then return end
 	local a = type(node.asset) == "table" and node.asset or node
 	local id = tonumber(a.id or a.assetId or node.id)
-	local nm = a.name or a.title or node.name or node.title
+		or idOf(a.audioId or a.audio_id or a.soundId or a.sound_id or a.assetid or a.asset_id or a.robloxId or a.roblox_id or a.audioID or a.code)
+	local nm = a.name or a.title or node.name or node.title or a.songName or a.song_name or a.trackName or a.track_name or a.song or a.track
 	if id and type(nm) == "string" then
 		local cr = node.creator or a.creator
 		local author = ""
@@ -317,7 +340,10 @@ local function collect(node, out, depth)
 		if m.dur then item.dur = m.dur end
 		if m.sub then item.sub = m.sub end
 		if m.tags then item.tags = m.tags end
-		if m.artist then item.artist = clean(m.artist) end
+		if m.artist then
+			item.artist = clean(m.artist)
+			if item.author == "" then item.author = item.artist end
+		end
 		out[#out + 1] = item
 		return
 	end
@@ -365,7 +391,9 @@ local function parseResponse(data)
 		local ids = {}
 		collectIds(data, ids, 0)
 		if #ids > 0 then
-			local d2 = decode(httpGet("https://apis.roblox.com/toolbox-service/v1/items/details?assetIds=" .. table.concat(ids, ",")))
+			local strIds = {}
+			for i, v in ipairs(ids) do strIds[i] = sid(v) end
+			local d2 = decode(httpGet("https://apis.roblox.com/toolbox-service/v1/items/details?assetIds=" .. table.concat(strIds, ",")))
 			if d2 then collect(d2, out, 0) end
 			if #out == 0 then
 				for _, id in ipairs(ids) do out[#out + 1] = { id = id, name = "", author = "" } end
@@ -375,9 +403,15 @@ local function parseResponse(data)
 	return out
 end
 
-W.ID_PATS = { "library/(%d+)", "rbxassetid://(%d+)", "asset/?%?id=(%d+)", "data%-[%w%-]*id=[\"'](%d+)[\"']", "/audio/(%d+)", "/catalog/(%d+)", "assetid=(%d+)" }
+W.ID_PATS = { "library/(%d+)", "rbxassetid://(%d+)", "asset/?%?id=(%d+)", "data%-[%w%-_]*id=[\"'](%d+)[\"']", "data%-[%w%-_]*code=[\"'](%d+)[\"']",
+	"/audio/(%d+)", "/catalog/(%d+)", "assetid=(%d+)", "/songs?/(%d+)", "/sounds?/(%d+)", "/tracks?/(%d+)", "/id/(%d+)",
+	"/music/[^\"'%s]-%-(%d+)[\"'/?#]", "/songs?/[^\"'%s]-%-(%d+)[\"'/?#]" }
+W.ARTIST = { "/artists?/", "/authors?/", "/creators?/", "/by/", "/users/", "/uploaders?/", "/profile/" }
 W.JUNK = { copy = true, copied = true, play = true, pause = true, stop = true, share = true, report = true, download = true,
 	view = true, preview = true, id = true, ["audio id"] = true, ["suggest tag +"] = true, ["suggest tag"] = true, more = true }
+W.SCAN_PAGES = 30
+W.SCAN_SECS = 40
+W.KEYS = { "q", "query", "search", "s", "keyword", "term", "text", "name", "title", "k", "searchterm", "search_query", "keywords", "song" }
 
 function W.text(s)
 	s = tostring(s):gsub("&amp;", "&"):gsub("&#39;", "'"):gsub("&apos;", "'"):gsub("&quot;", '"'):gsub("&lt;", "<"):gsub("&gt;", ">"):gsub("&nbsp;", " ")
@@ -392,30 +426,44 @@ function W.good(tx)
 	return true
 end
 
+function W.isArtistTag(tag)
+	if not tag:find("^<[aA][%s>]") then return false end
+	local href = tag:match("[hH][rR][eE][fF]%s*=%s*[\"']([^\"']*)[\"']")
+	if not href then return false end
+	href = href:lower()
+	for _, p in ipairs(W.ARTIST) do
+		if href:find(p) then return true end
+	end
+	return false
+end
+
 function W.extract(body)
 	body = tostring(body):gsub("<script.-</script>", " "):gsub("<style.-</style>", " "):gsub("<!%-%-.-%-%->", " ")
 	local toks = {}
 	local i, n = 1, #body
+	local artistNext = false
 	while i <= n do
 		local lt = body:find("<", i, true)
 		local stop = lt and (lt - 1) or n
 		if stop >= i then
 			local tx = W.text(body:sub(i, stop))
 			if tx ~= "" then
-				if tx:match("^%d+$") and #tx >= 6 and #tx <= 12 then
+				if tx:match("^%d+$") and #tx >= 6 and #tx <= 15 then
 					toks[#toks + 1] = { k = "idtext", v = tonumber(tx) }
 				else
-					toks[#toks + 1] = { k = "text", v = tx }
+					toks[#toks + 1] = { k = "text", v = tx, a = artistNext }
 				end
+				artistNext = false
 			end
 		end
 		if not lt then break end
 		local gt = body:find(">", lt, true)
 		if not gt then break end
 		local tag = body:sub(lt, gt)
+		if W.isArtistTag(tag) then artistNext = true end
 		for _, pat in ipairs(W.ID_PATS) do
 			local id = tag:match(pat)
-			if id and #id >= 4 and #id <= 12 then
+			if id and #id >= 4 and #id <= 15 then
 				toks[#toks + 1] = { k = "idtag", v = tonumber(id) }
 				break
 			end
@@ -433,24 +481,29 @@ function W.extract(body)
 			seen[tk.v] = true
 			local prev = idxs[n2 - 1] or 0
 			local nextp = idxs[n2 + 1] or (#toks + 1)
-			local before, after, dur = {}, {}, nil
+			local before, after, dur, art = {}, {}, nil, nil
 			for q = prev + 1, p - 1 do
 				local x = toks[q]
 				if x.k == "text" then
 					local mm, ss = x.v:match("^(%d+):(%d%d)$")
 					if mm then
 						dur = dur or (tonumber(mm) * 60 + tonumber(ss))
+					elseif x.a and W.good(x.v) then
+						art = x.v
 					elseif W.good(x.v) then
 						before[#before + 1] = x.v
 					end
 				end
 			end
+			local artAfter = nil
 			for q = p + 1, nextp - 1 do
 				local x = toks[q]
 				if x.k == "text" then
 					local mm, ss = x.v:match("^(%d+):(%d%d)$")
 					if mm then
 						if q <= p + 3 then dur = dur or (tonumber(mm) * 60 + tonumber(ss)) end
+					elseif x.a and W.good(x.v) then
+						artAfter = artAfter or x.v
 					elseif W.good(x.v) and #after < 2 then
 						after[#after + 1] = x.v
 					end
@@ -458,17 +511,41 @@ function W.extract(body)
 			end
 			local parts = {}
 			local nx = toks[p + 1]
-			if tk.k == "idtag" and nx and nx.k == "text" and W.good(nx.v) then
+			local author = art or artAfter or ""
+			if tk.k == "idtag" and nx and nx.k == "text" and not nx.a and W.good(nx.v) then
 				parts[1] = nx.v
+				author = artAfter or art or ""
 			else
-				for q = math.max(1, #before - 1), #before do parts[#parts + 1] = before[q] end
+				local take = (art or artAfter) and 1 or 2
+				for q = math.max(1, #before - take + 1), #before do parts[#parts + 1] = before[q] end
 				if #parts == 0 then
-					for q = 1, #after do parts[#parts + 1] = after[q] end
+					for q = 1, math.min(#after, take) do parts[#parts + 1] = after[q] end
 				end
 			end
-			local item = { id = tk.v, name = table.concat(parts, " - "):sub(1, 90), author = "" }
+			local item = { id = tk.v, name = table.concat(parts, " - "):sub(1, 90), author = author:sub(1, 60) }
 			if dur then item.dur = dur end
 			out[#out + 1] = item
+		end
+	end
+	return out
+end
+
+function W.embedded(body)
+	local out, seen = {}, {}
+	for attrs, inner in tostring(body):gmatch("<script([^>]*)>(.-)</script>") do
+		local a = attrs:lower()
+		if (a:find("json", 1, true) or a:find("__next_data__", 1, true)) and #inner > 20 and #inner < 600000 then
+			local data = decode(inner)
+			if type(data) == "table" then
+				local got = {}
+				collect(data, got, 0)
+				for _, it in ipairs(got) do
+					if it.id >= 1000 and not seen[it.id] and #out < 80 then
+						seen[it.id] = true
+						out[#out + 1] = it
+					end
+				end
+			end
 		end
 	end
 	return out
@@ -477,29 +554,131 @@ end
 function W.parse(body)
 	local data = decode(body)
 	if data then return parseResponse(data) end
+	local emb = W.embedded(body)
+	if #emb > 0 then return emb end
 	return W.extract(body)
 end
 
-function W.url(spec, q, k)
-	local url = spec.url
-	if not url:find("{q}", 1, true) then return nil end
+function W.slug(q)
+	local s = tostring(q):lower():gsub("[^%w]+", "-")
+	return (s:gsub("^%-+", ""):gsub("%-+$", ""))
+end
+
+function W.words(q)
+	local t = {}
+	for w in tostring(q):lower():gsub("[^%w]+", " "):gmatch("%S+") do t[#t + 1] = w end
+	return t
+end
+
+function W.kind(tpl)
+	if tpl:find("{q}", 1, true) or tpl:find("{plus}", 1, true) or tpl:find("{slug}", 1, true) then return "search" end
+	return "list"
+end
+
+function W.paged(tpl)
+	return tpl:find("{page}", 1, true) ~= nil or tpl:find("{page0}", 1, true) ~= nil or tpl:find("{/page}", 1, true) ~= nil
+		or tpl:find("{?page}", 1, true) ~= nil
+end
+
+function W.url(tpl, q, k)
 	local enc = HttpService:UrlEncode(q)
-	url = url:gsub("{q}", function() return enc end)
-	if url:find("{page}", 1, true) then
-		url = url:gsub("{page}", tostring(k + 1))
-	elseif k > 0 then
-		return false
+	local cut = tpl:find("{?page}", 1, true)
+	if cut then
+		local head, tail = tpl:sub(1, cut - 1), tpl:sub(cut + 7)
+		local mid = ""
+		if k > 0 then mid = (head:find("?", 1, true) and "&" or "?") .. "page=" .. (k + 1) end
+		tpl = head .. mid .. tail
 	end
+	local url = tpl
+	url = url:gsub("{q}", function() return enc end)
+	url = url:gsub("{plus}", function() return (enc:gsub("%%20", "+")) end)
+	url = url:gsub("{slug}", function() return W.slug(q) end)
+	url = url:gsub("{page}", function() return tostring(k + 1) end)
+	url = url:gsub("{page0}", function() return tostring(k) end)
+	url = url:gsub("{/page}", function() return k == 0 and "" or ("/" .. (k + 1)) end)
 	return url
 end
 
-function W.fetch(spec, q, k)
-	local url = W.url(spec, q, k)
-	if url == nil then return nil end
-	if url == false then return {} end
-	local body = httpGet(url)
+function W.match(item, words)
+	if #words == 0 then return true end
+	local text = " " .. table.concat(W.words((item.name or "") .. " " .. (item.author or "") .. " " .. (item.artist or "") .. " " .. (item.tags or "")), " ") .. " "
+	for _, w in ipairs(words) do
+		if not text:find(w, 1, true) then return false end
+	end
+	return true
+end
+
+function W.scan(tpl, q, k, c)
+	local st = c.scan
+	if not st then
+		st = { buf = {}, src = 0, done = false, seen = {}, left = W.SCAN_PAGES, t0 = os.clock(), fails = 0 }
+		c.scan = st
+		if W.paged(tpl) then
+			note("This site has no search link, so I'm looking through its pages for your words. It can take a few seconds.")
+		end
+	end
+	local PP = CONFIG.PerPage
+	local need = c.lite and 1 or (k + 1) * PP
+	local words = W.words(q)
+	while #st.buf < need and not st.done do
+		if st.left <= 0 or os.clock() - st.t0 > W.SCAN_SECS then
+			st.done = true
+			break
+		end
+		st.left = st.left - 1
+		local url = W.url(tpl, q, st.src)
+		st.src = st.src + 1
+		local body = httpGet(url, true)
+		if not body then
+			st.fails = st.fails + 1
+			if st.src == 1 or st.fails >= 2 then st.done = true end
+		else
+			local items = W.parse(body)
+			local fresh = 0
+			for _, it in ipairs(items) do
+				if not st.seen[it.id] then
+					st.seen[it.id] = true
+					fresh = fresh + 1
+					if W.match(it, words) then st.buf[#st.buf + 1] = it end
+				end
+			end
+			if fresh == 0 or not W.paged(tpl) then st.done = true end
+		end
+	end
+	local out = {}
+	for i = k * PP + 1, math.min(#st.buf, need) do out[#out + 1] = st.buf[i] end
+	return out
+end
+
+function W.run(tpl, q, k, c)
+	if W.kind(tpl) == "list" then return W.scan(tpl, q, k, c) end
+	if k > 0 and not W.paged(tpl) then return {} end
+	local body = httpGet(W.url(tpl, q, k), true)
 	if not body then return nil end
-	return W.parse(body)
+	local items = W.parse(body)
+	if tpl:find("{slug}", 1, true) then
+		for _, it in ipairs(items) do it.via = q end
+	end
+	return items
+end
+
+function W.fetch(spec, q, k, c)
+	c = c or {}
+	local urls = spec.urls or { spec.url }
+	if c.tpl then return W.run(c.tpl, q, k, c) end
+	local reached = false
+	for _, tpl in ipairs(urls) do
+		c.scan = nil
+		local r = W.run(tpl, q, 0, c)
+		if r ~= nil then reached = true end
+		if r and #r > 0 then
+			c.tpl = tpl
+			return r
+		end
+	end
+	c.scan = nil
+	if reached then return {} end
+	return nil
 end
 
 function W.count(items, word)
@@ -510,31 +689,121 @@ function W.count(items, word)
 	return n
 end
 
+function W.abs(base, href)
+	href = tostring(href):gsub("&amp;", "&")
+	if href:find("^https?://") then return href end
+	if href:find("^//") then return "https:" .. href end
+	local origin = base:match("^(https?://[^/]+)") or base
+	if href:find("^/") then return origin .. href end
+	if href == "" or href:find("^#") then return base end
+	local dir = base:gsub("[%?#].*$", ""):match("^(.*/)") or (origin .. "/")
+	if #dir <= #origin + 1 then dir = origin .. "/" end
+	return dir .. href
+end
+
+function W.findSearch(body, base)
+	local out, seen = {}, {}
+	local function add(tpl)
+		if tpl and not seen[tpl] and tpl:find("^https?://") and tpl:find("{q}", 1, true) then
+			seen[tpl] = true
+			out[#out + 1] = tpl
+		end
+	end
+	for tag in body:gmatch("<[lL][iI][nN][kK][^>]*>") do
+		if tag:lower():find("opensearch", 1, true) then
+			local href = tag:match("[hH][rR][eE][fF]%s*=%s*[\"']([^\"']*)[\"']")
+			if href then
+				local xml = httpGet(W.abs(base, href), true)
+				if xml then
+					for url in xml:gmatch("<[uU]rl[^>]-template%s*=%s*[\"']([^\"']+)[\"']") do
+						url = url:gsub("&amp;", "&"):gsub("{searchTerms%??}", "{q}"):gsub("{startPage%??}", "{page}"):gsub("{[%w:]+%?}", "")
+						add(W.abs(base, url))
+					end
+				end
+			end
+		end
+	end
+	for url in body:gmatch("\"urlTemplate\"%s*:%s*\"([^\"]+)\"") do
+		url = url:gsub("\\/", "/"):gsub("\\u0026", "&"):gsub("{search_term_string}", "{q}"):gsub("{query}", "{q}"):gsub("{searchTerms}", "{q}")
+		add(W.abs(base, url))
+	end
+	for attrs, inner in body:gmatch("<[fF][oO][rR][mM]([^>]*)>(.-)</[fF][oO][rR][mM]>") do
+		local method = (attrs:match("[mM][eE][tT][hH][oO][dD]%s*=%s*[\"']([^\"']*)[\"']") or "get"):lower()
+		if method ~= "post" then
+			local action = attrs:match("[aA][cC][tT][iI][oO][nN]%s*=%s*[\"']([^\"']*)[\"']") or ""
+			for tag in inner:gmatch("<[iI][nN][pP][uU][tT][^>]*>") do
+				local nm = tag:match("[nN][aA][mM][eE]%s*=%s*[\"']([^\"']*)[\"']")
+				local ty = (tag:match("[tT][yY][pP][eE]%s*=%s*[\"']([^\"']*)[\"']") or "text"):lower()
+				if nm and (ty == "text" or ty == "search") then
+					local lname = nm:lower()
+					local known = false
+					for _, key in ipairs(W.KEYS) do
+						if lname == key then known = true end
+					end
+					if known or ty == "search" then
+						local target = W.abs(base, action)
+						local sep = target:find("?", 1, true) and "&" or "?"
+						add(target .. sep .. nm .. "={q}")
+					end
+				end
+			end
+		end
+	end
+	return out
+end
+
+function W.findPaging(body, base)
+	local root = base:gsub("[%?#].*$", ""):gsub("/+$", "")
+	for href in body:gmatch("[hH][rR][eE][fF]%s*=%s*[\"']([^\"']+)[\"']") do
+		local url = W.abs(base, href)
+		if url:sub(1, #root) == root then
+			local rest = url:sub(#root + 1)
+			if rest == "/2" or rest == "/2/" then return root .. "{/page}" end
+			if rest == "/page/2" or rest == "/page/2/" then return root .. "/page/{page}" end
+			local pre = rest:match("^(.-[?&][%w_]+=)2$")
+			if pre then return root .. pre .. "{page}" end
+		end
+	end
+	return nil
+end
+
 function W.discover(base)
+	base = base:gsub("#.*$", "")
 	local sep = base:find("?", 1, true) and "&" or "?"
 	local root = base:gsub("/+$", "")
-	local tpls = {}
-	for _, key in ipairs({ "search", "q", "query", "s", "keyword", "term", "text", "name", "title" }) do
-		tpls[#tpls + 1] = base .. sep .. key .. "={q}"
+	local body0 = httpGet(base, true)
+	if not body0 then return nil, "unreachable" end
+	local tpls, seen = {}, {}
+	local function push(t)
+		if not seen[t] then
+			seen[t] = true
+			tpls[#tpls + 1] = t
+		end
 	end
-	tpls[#tpls + 1] = root .. "/search/{q}"
-	tpls[#tpls + 1] = root .. "/search?q={q}"
-	tpls[#tpls + 1] = root .. "/search?query={q}"
-	local baseHits = 0
-	local body0 = httpGet(base)
-	if body0 then baseHits = W.count(W.parse(body0), "love") end
+	for _, t in ipairs(W.findSearch(body0, base)) do push(t) end
+	for _, key in ipairs({ "search", "q", "query", "s", "keyword", "term", "text", "name", "title" }) do
+		push(base .. sep .. key .. "={q}")
+	end
+	push(root .. "/search/{q}")
+	push(root .. "/search?q={q}")
+	push(root .. "/search?query={q}")
+	local items0 = W.parse(body0)
+	local baseHits = W.count(items0, "love")
 	for _, tpl in ipairs(tpls) do
-		local url = tpl:gsub("{q}", "love")
-		local body = httpGet(url)
+		local body = httpGet(W.url(tpl, "love", 0), true)
 		if body then
 			local items = W.parse(body)
 			local hits = W.count(items, "love")
 			if #items > 0 and hits >= 1 and (hits > baseHits or (hits >= 3 and hits * 2 >= #items)) then
-				return tpl, #items
+				return { urls = { tpl } }, #items
 			end
 		end
 	end
-	return nil
+	if #items0 >= 3 then
+		local pg = W.findPaging(body0, base)
+		return { urls = { pg or base } }, #items0
+	end
+	return nil, "nosearch"
 end
 
 PLAT.FILE = "BoomboxPlatform.json"
@@ -542,7 +811,11 @@ PLAT.FILE = "BoomboxPlatform.json"
 function PLAT.save()
 	if not writefile then return end
 	local custom = {}
-	for name, spec in pairs(PLAT.custom) do custom[name] = { url = spec.url, title = spec.title } end
+	for name, spec in pairs(PLAT.custom) do
+		local urls = {}
+		for i, u in ipairs(spec.urls) do urls[i] = u end
+		custom[name] = { url = urls[1], urls = urls, title = spec.title }
+	end
 	pcall(function() writefile(PLAT.FILE, HttpService:JSONEncode({ platform = PLAT.cur, custom = custom })) end)
 end
 
@@ -554,8 +827,15 @@ function PLAT.load()
 		if type(d) ~= "table" then return end
 		if type(d.custom) == "table" then
 			for name, spec in pairs(d.custom) do
-				if type(name) == "string" and type(spec) == "table" and type(spec.url) == "string" then
-					PLAT.custom[name] = { url = spec.url, title = tostring(spec.title or name) }
+				if type(name) == "string" and type(spec) == "table" then
+					local urls = {}
+					if type(spec.urls) == "table" then
+						for _, u in ipairs(spec.urls) do
+							if type(u) == "string" and #urls < 6 then urls[#urls + 1] = u end
+						end
+					end
+					if #urls == 0 and type(spec.url) == "string" then urls[1] = spec.url end
+					if #urls > 0 then PLAT.custom[name] = { urls = urls, url = urls[1], title = tostring(spec.title or name) } end
 				end
 			end
 		end
@@ -564,6 +844,13 @@ function PLAT.load()
 	end)
 end
 PLAT.load()
+
+function PLAT.flush(name)
+	local pre = name .. "|"
+	for key in pairs(QC) do
+		if key:sub(1, #pre) == pre then QC[key] = nil end
+	end
+end
 
 local function fetchEp(c, q, k, ep)
 	local enc = HttpService:UrlEncode(q)
@@ -618,7 +905,7 @@ local function fetchServerPage(c, q, k, plat)
 	end
 	local spec = PLAT.custom[p]
 	if not spec then return nil end
-	return W.fetch(spec, q, k)
+	return W.fetch(spec, q, k, c)
 end
 
 local AUTH = { FILE = "BoomboxBlockedAuthors.json", list = {}, keys = {}, hits = 0, mark = 0 }
@@ -861,7 +1148,7 @@ end
 
 local function strictScore(c, qw, aw)
 	local nl, nset = wordsOf(c.name)
-	local _, aset = wordsOf(c.author)
+	local _, aset = wordsOf((c.author or "") .. " " .. (c.via or ""))
 	local need = {}
 	for _, w in ipairs(qw) do
 		if not STOPW[w] then need[#need + 1] = w end
@@ -980,7 +1267,7 @@ function K.probe(id)
 	local len = nil
 	pcall(function()
 		local s = Instance.new("Sound")
-		s.SoundId = "rbxassetid://" .. id
+		s.SoundId = "rbxassetid://" .. sid(id)
 		s.Volume = 0
 		ContentProvider:PreloadAsync({ s })
 		len = tonumber(s.TimeLength)
@@ -1414,7 +1701,7 @@ local function rememberHome(snd)
 end
 
 local function findSound(id, tool, deep)
-	local needle = tostring(id)
+	local needle = sid(id)
 	local cached = SC.map[needle]
 	if cached then
 		local ok, good = pcall(function() return cached.Parent ~= nil and soundMatches(cached, needle) end)
@@ -1473,7 +1760,7 @@ local function guiPlay(id)
 				for _, d in ipairs(desc) do
 					if d:IsA("TextBox") then
 						if nameLooksLikeBoombox(d, pg) then
-							d.Text = tostring(id)
+							d.Text = sid(id)
 							hit = true
 						end
 					elseif d:IsA("TextButton") or d:IsA("ImageButton") then
@@ -1548,7 +1835,7 @@ local function playAudio(tool, c, quick)
 		function() return fireAll(tool, "PlaySong", id) end,
 		function() return fireAll(tool, "Play", id) end,
 		function() return fireAll(tool, "play", id) end,
-		function() return fireAll(tool, "PlaySong", "rbxassetid://" .. id) end,
+		function() return fireAll(tool, "PlaySong", "rbxassetid://" .. sid(id)) end,
 		function() return fireAll(tool, id) end,
 		function() return guiPlay(id) and 1 or 0 end,
 	}
@@ -1558,7 +1845,7 @@ local function playAudio(tool, c, quick)
 		if i ~= goodForm then order[#order + 1] = i end
 	end
 	local deepTried = false
-	SC.deep[tostring(id)] = nil
+	SC.deep[sid(id)] = nil
 	for n, i in ipairs(order) do
 		if quick and n > 2 then break end
 		local sent = forms[i]()
@@ -1594,7 +1881,7 @@ local function stopBoombox()
 end
 
 local function label(c)
-	local l = c.name ~= "" and c.name or ("audio " .. c.id)
+	local l = c.name ~= "" and c.name or ("audio " .. sid(c.id))
 	l = l:sub(1, 60)
 	if c.author ~= "" then l = l .. " by " .. c.author:sub(1, 25) end
 	return l
@@ -1606,7 +1893,7 @@ local CMD_LINES = {
 	"Boombox commands (3/6): /audio search <words> [page 1-1000] | /audio next | /audio prev | /audio id <number> | /audio grab id <title> [author]",
 	"Boombox commands (4/6): /album create <name> | /album load <name> | /album add <audio> <album> | /album delete <name> | /album audio remove <audio> <album>",
 	"Boombox commands (5/6): /search platform [name] | /search platform add <name> <url> | /search author block|unblock|list <name> | /album list [name] | /album skip | /album stop",
-	"Boombox commands (6/6): /audio help [command] | /cmds | owner only: /whitelist <player> | /blacklist <player> | /audio access everyone|friends|me | /audio strict on|off",
+	"Boombox commands (6/6): /audio help [command] | /cmds | /credits | owner only: /whitelist <player> | /blacklist <player> | /audio access everyone|friends|me | /audio strict on|off",
 }
 local HELP = {
 	play = "/play <title> [author] [sfx|long|song] - queues that audio (exact match). The type word is optional and narrows the search. /play <audio id> queues that exact id.",
@@ -1616,11 +1903,12 @@ local HELP = {
 	skip = "/skip - skips the audio that is playing and plays the next one in the queue. If the queue is empty it stops the boombox.",
 	queue = "/queue - shows what is queued. /queue remove <number|title|last> takes one out (yours; the owner can remove any). /queue clear removes all of yours.",
 	types = "sfx = sound effects (about 10 s or less), short = under 45 s, song = normal music, long = 5 min or more. Put one last: /play explosion sfx. I check the real length when it plays.",
-	platform = "/search platform [name] - shows or changes where I search: audio (Roblox audio search, the default), catalog, or a site added with /search platform add <name> <url with {q}>. Saved. Owner only.",
+	platform = "/search platform [name] - sets where I search: audio (default), catalog, robloxden or any site: /search platform add <name> <url with {q}>. Also test, info, remove. Owner only.",
 	search = "/audio search <words> - lists up to 10 audios in chat. /audio search <page 1-1000> shows another page of the same search. /audio next and /audio prev flip pages.",
 	id = "/audio id <number> - sends the audio id for that number from your last /audio search (it is also copied to your clipboard).",
 	grab = "/audio grab id <title> [author] - sends the id of that audio, or 'audio may have been removed/banned' if there is no exact match.",
 	cmds = "/cmds - lists every command in chat.",
+	credits = "/credits - shows who made this script.",
 	whitelist = "/whitelist <player> - lets that player use my boombox commands, even when access is set to friends or me. /whitelist alone shows both lists. Owner only.",
 	blacklist = "/blacklist <player> - takes away that player's access, even when access is set to everyone. /whitelist <player> gives it back. Owner only.",
 	access = "/audio access everyone|friends|me - who may use the commands. /whitelist and /blacklist override it for single players. Owner only.",
@@ -1651,6 +1939,10 @@ local ALBUM_SUB = { stop = "albumskip", skip = "albumskip", new = "create", make
 
 local function showCmds()
 	for _, line in ipairs(CMD_LINES) do sendChat(line) end
+end
+
+local function showCredits()
+	sendChat("Boombox script - Created by: " .. CONFIG.CreditsBy .. " | Discord user: " .. CONFIG.CreditsDiscord)
 end
 
 local function showHelp(name)
@@ -1804,7 +2096,7 @@ local function doPlay(rest, who)
 end
 
 local function copyId(id, who)
-	if who == LocalPlayer and setclipboard then pcall(setclipboard, tostring(id)) end
+	if who == LocalPlayer and setclipboard then pcall(setclipboard, sid(id)) end
 end
 
 local function listPage(L, query, page)
@@ -1847,7 +2139,7 @@ local function listPage(L, query, page)
 	for _, e in ipairs(got) do
 		L.byIdx[e.idx] = e.item
 		local it = e.item
-		local nm = it.name ~= "" and it.name or ("audio " .. it.id)
+		local nm = it.name ~= "" and it.name or ("audio " .. sid(it.id))
 		entries[#entries + 1] = e.idx .. ". " .. nm:sub(1, 45) .. (it.author ~= "" and (" - " .. it.author:sub(1, 20)) or "")
 	end
 	sendList("Audio search \"" .. query:sub(1, 40) .. "\" page " .. page .. ":", entries, " | ")
@@ -1912,7 +2204,7 @@ local function doAudio(rest, who)
 			return
 		end
 		copyId(item.id, who)
-		sendChat("Audio #" .. n .. ": " .. label(item) .. " - id " .. item.id)
+		sendChat("Audio #" .. n .. ": " .. label(item) .. " - id " .. sid(item.id))
 
 	elseif sub == "grab" then
 		local q = arg:gsub("^[iI][dD]%s+", "")
@@ -1963,14 +2255,24 @@ end
 PLAT.ALIAS = { roblox = "audio", ["roblox audio"] = "audio", ["audio search"] = "audio", ["roblox audio search"] = "audio",
 	creator = "audio", ["creator store"] = "audio", store = "audio", toolbox = "audio", search = "audio",
 	["roblox catalog"] = "catalog", marketplace = "catalog", library = "catalog", ["roblox library"] = "catalog",
-	den = "robloxden", ["roblox den"] = "robloxden", ["roblox music codes"] = "robloxden", ["music codes"] = "robloxden" }
-PLAT.PRESET = { robloxden = "https://robloxden.com/music-codes" }
+	den = "robloxden", ["roblox den"] = "robloxden", ["roblox music codes"] = "robloxden", ["music codes"] = "robloxden",
+	["roblox song"] = "robloxsong", ["roblox songs"] = "robloxsong", ["roblox song id"] = "robloxsong",
+	["rblx db"] = "rblxdb", ["roblox db"] = "rblxdb", ["rblx database"] = "rblxdb" }
+PLAT.PRESET = {
+	robloxden = { title = "Roblox Den", urls = { "https://robloxden.com/music-codes/artists/{slug}", "https://robloxden.com/music-codes/tags/{slug}",
+		"https://robloxden.com/music-codes{/page}" } },
+	robloxsong = "https://robloxsong.com",
+	rblxdb = "https://rblxdb.com/music",
+}
 
 function PLAT.label(name)
 	if name == "audio" then return "Roblox audio search" end
 	if name == "catalog" then return "Roblox catalog" end
 	local spec = PLAT.custom[name]
-	return spec and spec.title or name
+	if spec then return spec.title end
+	local pre = PLAT.PRESET[name]
+	if type(pre) == "table" then return pre.title end
+	return name
 end
 
 function PLAT.names()
@@ -1985,6 +2287,14 @@ function PLAT.names()
 	return out
 end
 
+function PLAT.resolve(arg)
+	local key = clean(arg):lower()
+	if PLAT.custom[key] then return key end
+	local name = PLAT.ALIAS[key] or key
+	if name == "audio" or name == "catalog" or PLAT.custom[name] or PLAT.PRESET[name] then return name end
+	return nil
+end
+
 function PLAT.show()
 	local names = {}
 	for _, n in ipairs(PLAT.names()) do names[#names + 1] = (n == PLAT.cur) and ("[" .. n .. "]") or n end
@@ -1992,7 +2302,8 @@ function PLAT.show()
 	if PLAT.cur == "audio" and PLAT.eff() == "catalog" then now = now .. " - using the catalog for a moment" end
 	sendChat("Search platform: " .. now .. ". It is saved, so it stays after you rejoin.")
 	sendList("Platforms:", names, ", ")
-	sendChat("Change it with /search platform <name>. Add a site with /search platform add <name> <url> (put {q} where the search words go).")
+	sendChat("Change it with /search platform <name>. Add any site: /search platform add <name> <url> (put {q} where the search words go).")
+	sendChat("Or give just the site link and I look for its search. Also: /search platform test|info|remove <name>")
 end
 
 function PLAT.use(name)
@@ -2002,37 +2313,65 @@ function PLAT.use(name)
 	sendChat("Search platform is now " .. PLAT.label(name) .. ". Saved - it stays after you rejoin or run the script again.")
 end
 
-function PLAT.test()
+function PLAT.install(name, spec)
+	PLAT.flush(name)
+	local urls = {}
+	for i, u in ipairs(spec.urls) do urls[i] = u end
+	PLAT.custom[name] = { urls = urls, url = urls[1], title = spec.title or name }
+end
+
+function PLAT.test(name)
 	LASTERR = nil
-	local got = getItems("love", 0, 1, nil, true)
+	name = name or PLAT.cur
+	local tc = qcache("love", name)
+	tc.lite = true
+	local got = getItems("love", 0, 3, name, true)
+	QC[PLAT.key("love", name)] = nil
 	if #got == 0 then
-		sendChat("Heads up: a test search on " .. PLAT.label(PLAT.cur) .. " found nothing, so it may be down or block scripts. /search platform audio goes back.")
+		sendChat("Heads up: a test search on " .. PLAT.label(name):sub(1, 30) .. " found nothing - it may be down, block scripts or need a different link.")
+		sendChat("/search platform info " .. name:sub(1, 20) .. " shows the links I use. /search platform audio goes back.")
 		return false
 	end
+	local first = got[1].item
+	local nm = first.name ~= "" and first.name or "audio"
+	sendChat("Test search on " .. PLAT.label(name) .. " worked, e.g. " .. (nm .. " (" .. sid(first.id) .. ")"):sub(1, 70) .. ".")
 	return true
+end
+
+function PLAT.nofind(host, why)
+	if why == "unreachable" then
+		return "I couldn't open " .. host .. " - it may be down or block scripts."
+	end
+	return "I couldn't find a way to search " .. host:sub(1, 30) .. " - its search may run inside the page, which scripts can't use. If you know its search link: /search platform add <name> <url with {q}>"
 end
 
 function PLAT.choose(arg)
 	local key = clean(arg):lower()
-	local name = key
-	if not PLAT.custom[key] then name = PLAT.ALIAS[key] or key end
-	if name == "audio" or name == "catalog" or PLAT.custom[name] then
+	local name = PLAT.resolve(key)
+	if name == "audio" or name == "catalog" or (name and PLAT.custom[name]) then
 		PLAT.use(name)
 		if name ~= "audio" and name ~= "catalog" then PLAT.test() end
-		return
+		return true
 	end
-	local base = PLAT.PRESET[name]
-	if base then
+	local pre = name and PLAT.PRESET[name]
+	if type(pre) == "table" then
+		PLAT.install(name, pre)
+		PLAT.use(name)
+		PLAT.test()
+		return true
+	end
+	if type(pre) == "string" then
 		sendChat("Checking how to search " .. name .. " (this takes a few seconds)...")
-		local tpl = W.discover(base)
-		if tpl then
-			PLAT.custom[name] = { url = tpl, title = name }
+		local spec, why = W.discover(pre)
+		if spec then
+			spec.title = name
+			PLAT.install(name, spec)
 			PLAT.use(name)
 			PLAT.test()
-		else
-			sendChat("I couldn't find a search address for " .. name .. " - its search may run inside the web page, which scripts can't use. If you know its search link: /search platform add " .. name .. " <url with {q}>")
+			return true
 		end
-		return
+		sendChat(PLAT.nofind(name, why))
+		return false
 	end
 	local hits = {}
 	if #key >= 2 then
@@ -2041,66 +2380,106 @@ function PLAT.choose(arg)
 		end
 	end
 	if #hits == 1 then
-		PLAT.choose(hits[1])
-		return
+		return PLAT.choose(hits[1])
 	end
 	sendChat("I don't know a platform called " .. key:sub(1, 24) .. ".")
 	sendList("Platforms:", PLAT.names(), ", ")
+	return false
 end
 
 function PLAT.add(arg)
-	local name, url = arg:match("^(%S+)%s+(%S+)$")
-	if not name then
-		sendChat("Use /search platform add <name> <url>. Put {q} where the search words go, like <site>/search?q={q}. Without {q} I try to find the search myself.")
-		return
+	local words = {}
+	for w in arg:gmatch("%S+") do words[#words + 1] = w end
+	local name = words[1] and words[1]:lower()
+	local function usage()
+		sendChat("Use /search platform add <name> <url>. Put {q} where the search words go, like <site>/search?q={q} ({slug} = lil-uzi-vert style, {page} = page number).")
+		sendChat("Give several links to try them in order, or just the site link and I look for its search myself.")
+		return false
 	end
-	name = name:lower()
+	if not name then return usage() end
+	if #words == 1 then
+		if PLAT.resolve(name) then return PLAT.choose(name) end
+		return usage()
+	end
 	if not name:match("^[%w%-_]+$") or #name < 2 or #name > 20 then
 		sendChat("Platform names are 2-20 letters, numbers or dashes.")
-		return
+		return false
 	end
 	local aliasOf = PLAT.ALIAS[name]
-	if name == "audio" or name == "catalog" or (aliasOf and aliasOf ~= "robloxden") then
+	if name == "audio" or name == "catalog" or (aliasOf and not PLAT.PRESET[aliasOf]) then
 		sendChat("That name is taken - pick another one.")
-		return
+		return false
 	end
-	url = url:gsub("{query}", "{q}"):gsub("{search}", "{q}"):gsub("{term}", "{q}"):gsub("%%s", "{q}")
-	if not url:match("^https?://[%w%-%.]+") then
-		sendChat("The address has to start with http:// or https://")
-		return
-	end
-	local host = url:match("^https?://([^/%?]+)") or name
-	if not url:find("{q}", 1, true) then
-		sendChat("Checking how to search " .. host .. " (a few seconds)...")
-		local tpl = W.discover(url)
-		if not tpl then
-			sendChat("I couldn't find a search on that page. Give me the full search link with {q} where the words go.")
-			return
+	local urls = {}
+	for i = 2, math.min(#words, 7) do
+		local u = words[i]:gsub("{query}", "{q}"):gsub("{search}", "{q}"):gsub("{term}", "{q}"):gsub("%%s", "{q}")
+		if not u:match("^https?://[%w%-%.]+") then
+			sendChat("The address has to start with http:// or https://")
+			return false
 		end
-		url = tpl
+		urls[#urls + 1] = u
 	end
-	PLAT.custom[name] = { url = url, title = name }
+	local host = urls[1]:match("^https?://([^/%?]+)") or name
+	local spec = { urls = urls, title = name }
+	if #urls == 1 and W.kind(urls[1]) == "list" and not W.paged(urls[1]) then
+		sendChat("Checking how to search " .. host .. " (a few seconds)...")
+		local found, why = W.discover(urls[1])
+		if not found then
+			sendChat(PLAT.nofind(host, why))
+			return false
+		end
+		spec.urls = found.urls
+	end
+	PLAT.install(name, spec)
 	PLAT.use(name)
 	PLAT.test()
+	return true
+end
+
+function PLAT.info(arg)
+	local name = trim(arg) == "" and PLAT.cur or PLAT.resolve(arg)
+	if not name then
+		sendChat("I don't know a platform called " .. clean(arg):sub(1, 24) .. ".")
+		return
+	end
+	if name == "audio" or name == "catalog" then
+		sendChat(PLAT.label(name) .. " is built in - it has no links to change.")
+		return
+	end
+	local spec = PLAT.custom[name]
+	local pre = PLAT.PRESET[name]
+	local urls = spec and spec.urls or (type(pre) == "table" and pre.urls) or nil
+	if not urls then
+		sendChat(PLAT.label(name) .. " isn't added yet - /search platform " .. name .. " adds it.")
+		return
+	end
+	sendChat(PLAT.label(name) .. " uses " .. #urls .. " link" .. (#urls == 1 and "" or "s") .. ", tried in this order:")
+	for i, u in ipairs(urls) do
+		if i > 4 then break end
+		local kind = W.kind(u) == "search" and "search" or "pages"
+		sendChat(i .. ") " .. kind .. ": " .. u:sub(1, 150))
+	end
 end
 
 function PLAT.remove(arg)
 	local name = clean(arg):lower()
 	if name == "audio" or name == "catalog" then
 		sendChat("The built-in platforms can't be removed.")
-		return
+		return false
 	end
 	if not PLAT.custom[name] then
 		sendChat("There's no added platform called " .. name:sub(1, 20) .. ".")
-		return
+		return false
 	end
 	PLAT.custom[name] = nil
+	PLAT.flush(name)
 	if PLAT.cur == name then
 		PLAT.use("audio")
 	else
 		PLAT.save()
 	end
 	sendChat("Removed the platform " .. name .. ".")
+	return true
 end
 
 function AUTH.afterChange()
@@ -2229,6 +2608,15 @@ function PLAT.cmd(rest, who)
 		PLAT.add(a2)
 	elseif s2 == "remove" or s2 == "delete" or s2 == "del" or s2 == "rm" then
 		PLAT.remove(a2)
+	elseif s2 == "test" then
+		local name = a2 == "" and PLAT.cur or PLAT.resolve(a2)
+		if not name or not (name == "audio" or name == "catalog" or PLAT.custom[name]) then
+			sendChat("I can only test a platform that is added. /search platform to see the list.")
+		else
+			PLAT.test(name)
+		end
+	elseif s2 == "info" or s2 == "links" or s2 == "link" or s2 == "url" then
+		PLAT.info(a2)
 	else
 		PLAT.choose(arg)
 	end
@@ -2309,7 +2697,7 @@ local function saveAlbums()
 	for _, uid in ipairs(uids) do
 		for _, al in ipairs(ALBUMS[uid]) do
 			local tr = {}
-			for i, tk in ipairs(al.tracks) do tr[i] = { id = tk.id, name = tk.name, author = tk.author } end
+			for i, tk in ipairs(al.tracks) do tr[i] = { id = sid(tk.id), name = tk.name, author = tk.author } end
 			data.albums[#data.albums + 1] = { uid = uid, name = al.name, tracks = tr }
 		end
 	end
@@ -2409,7 +2797,7 @@ local function splitAlbumText(uid, text)
 end
 
 local function lookupId(id)
-	local d = decode(httpGet("https://apis.roblox.com/toolbox-service/v1/items/details?assetIds=" .. id))
+	local d = decode(httpGet("https://apis.roblox.com/toolbox-service/v1/items/details?assetIds=" .. sid(id)))
 	if d then
 		local out = {}
 		collect(d, out, 0)
@@ -2484,7 +2872,7 @@ local function matchTracks(al, text)
 end
 
 local function trackName(tk)
-	return (tk.name ~= "" and tk.name or ("audio " .. tk.id))
+	return (tk.name ~= "" and tk.name or ("audio " .. sid(tk.id)))
 end
 
 local function albumCreate(who, arg)
@@ -2553,7 +2941,7 @@ local function albumAdd(who, arg)
 	end
 	al.tracks[#al.tracks + 1] = { id = c.id, name = c.name or "", author = c.author or "" }
 	saveAlbums()
-	sendChat("Added " .. label(c) .. " (" .. c.id .. ") to " .. dn(who) .. "'s album " .. al.name .. " as track " .. #al.tracks .. ".")
+	sendChat("Added " .. label(c) .. " (" .. sid(c.id) .. ") to " .. dn(who) .. "'s album " .. al.name .. " as track " .. #al.tracks .. ".")
 end
 
 local function albumDelete(who, arg)
@@ -2794,10 +3182,10 @@ function Q.play(e, gen)
 	NOW = started
 	if e.album then
 		e.run.played = e.run.played + 1
-		sendChat("Now playing (" .. e.i .. "/" .. e.n .. "): " .. label(started) .. " (" .. started.id .. ")" .. K.tag(started) .. " - " .. dn(e.who) .. "'s album " .. e.album.name)
+		sendChat("Now playing (" .. e.i .. "/" .. e.n .. "): " .. label(started) .. " (" .. sid(started.id) .. ")" .. K.tag(started) .. " - " .. dn(e.who) .. "'s album " .. e.album.name)
 	else
 		local by = (e.who and e.who ~= LocalPlayer) and (" - requested by " .. dn(e.who)) or ""
-		sendChat("Now playing: " .. label(started) .. " (" .. started.id .. ")" .. K.tag(started) .. by)
+		sendChat("Now playing: " .. label(started) .. " (" .. sid(started.id) .. ")" .. K.tag(started) .. by)
 	end
 	local more = Q.wait(tool, started, gen)
 	if gen ~= playGen or gone then return true end
@@ -2915,7 +3303,7 @@ end
 
 function Q.line(i, e)
 	local c = e.cands[1]
-	local nm = (c.name ~= "" and c.name or ("audio " .. c.id)):sub(1, 28)
+	local nm = (c.name ~= "" and c.name or ("audio " .. sid(c.id))):sub(1, 28)
 	local au = c.author ~= "" and (" - " .. c.author:sub(1, 14)) or ""
 	return i .. ". " .. nm .. au .. K.tag(c) .. " (" .. dn(e.who):sub(1, 10) .. ")"
 end
@@ -3330,6 +3718,7 @@ do
 		"/audio grab id <title> [author]",
 		"/audio help [command]",
 		"/cmds",
+		"/credits",
 		"/volume <0-10>",
 		"/album create <name>",
 		"/album load <name>",
@@ -3342,6 +3731,8 @@ do
 		"/search <words>",
 		"/search platform [name]",
 		"/search platform add <name> <url>",
+		"/search platform test [name]",
+		"/search platform info [name]",
 		"/search platform remove <name>",
 		"/search author block <name>",
 		"/search author unblock <name>",
@@ -3377,6 +3768,7 @@ do
 	local UIS = nil
 	pcall(function() UIS = game:GetService("UserInputService") end)
 	G.PAGE = 20
+	G.logos = {}
 	G.CAP = 200
 	G.dragAt = -100
 	G.DEFAULTQ = { any = "music", sfx = "sfx", music = "music", song = "song", long = "1 hour" }
@@ -3431,7 +3823,7 @@ do
 	end
 
 	function G.thumb(id)
-		return "rbxthumb://type=Asset&id=" .. id .. "&w=420&h=420"
+		return "rbxthumb://type=Asset&id=" .. sid(id) .. "&w=420&h=420"
 	end
 
 	function G.upgrade(obj, id)
@@ -3440,12 +3832,105 @@ do
 			if gone or not obj.Parent or obj.IsLoaded == true then return end
 			local tex = nil
 			pcall(function()
-				local list = game:GetObjects("rbxassetid://" .. id)
+				local list = game:GetObjects("rbxassetid://" .. sid(id))
 				local d = list and list[1]
 				if d and d:IsA("Decal") then tex = d.Texture end
 				if d then pcall(function() d:Destroy() end) end
 			end)
 			if type(tex) == "string" and tex ~= "" and obj.Parent then obj.Image = tex end
+		end)
+	end
+
+	function G.keyOut(rd, wr, w, h)
+		if w < 4 or h < 4 or w * h > 262144 then return false, 0 end
+		local function px(x, y)
+			local o = (y * w + x) * 4
+			return rd(o), rd(o + 1), rd(o + 2), rd(o + 3)
+		end
+		local sr, sg, sb, n = 0, 0, 0, 0
+		for _, c in ipairs({ { 0, 0 }, { w - 1, 0 }, { 0, h - 1 }, { w - 1, h - 1 } }) do
+			local r, g, b, a = px(c[1], c[2])
+			if a > 200 then sr, sg, sb, n = sr + r, sg + g, sb + b, n + 1 end
+		end
+		if n < 3 then return false, 0 end
+		local br, bg, bb = sr / n, sg / n, sb / n
+		if math.max(br, bg, bb) > 90 then return false, 0 end
+		local function isBg(x, y)
+			local r, g, b, a = px(x, y)
+			if a < 20 then return true end
+			return math.max(math.abs(r - br), math.abs(g - bg), math.abs(b - bb)) <= 38
+		end
+		local seen, stack, removed, edge = {}, {}, 0, {}
+		local function push(x, y)
+			if x < 0 or y < 0 or x >= w or y >= h then return end
+			local k = y * w + x
+			if seen[k] then return end
+			if isBg(x, y) then
+				seen[k] = true
+				stack[#stack + 1] = k
+			else
+				edge[k] = true
+			end
+		end
+		for x = 0, w - 1 do
+			push(x, 0)
+			push(x, h - 1)
+		end
+		for y = 1, h - 2 do
+			push(0, y)
+			push(w - 1, y)
+		end
+		while #stack > 0 do
+			local k = table.remove(stack)
+			local x, y = k % w, math.floor(k / w)
+			wr(k * 4 + 3, 0)
+			removed = removed + 1
+			push(x + 1, y)
+			push(x - 1, y)
+			push(x, y + 1)
+			push(x, y - 1)
+		end
+		for k in pairs(edge) do
+			local x, y = k % w, math.floor(k / w)
+			local r, g, b, a = px(x, y)
+			if math.max(r, g, b) < 110 and a > 140 then wr(k * 4 + 3, 140) end
+		end
+		return removed > 0, removed
+	end
+
+	function G.clear(labels, id)
+		task.spawn(function()
+			pcall(function()
+				local AS = game:GetService("AssetService")
+				local tex = nil
+				pcall(function()
+					local list = game:GetObjects("rbxassetid://" .. sid(id))
+					local d = list and list[1]
+					if d and d:IsA("Decal") then tex = d.Texture end
+					if d then pcall(function() d:Destroy() end) end
+				end)
+				local img = nil
+				if type(tex) == "string" and tex ~= "" then
+					pcall(function() img = AS:CreateEditableImageAsync(Content.fromUri(tex)) end)
+				end
+				if not img then
+					pcall(function() img = AS:CreateEditableImageAsync(Content.fromAssetId(tonumber(id))) end)
+				end
+				if not img then return end
+				pcall(function() img:Resize(Vector2.new(128, 128)) end)
+				local size = img.Size
+				local buf = img:ReadPixelsBuffer(Vector2.new(0, 0), size)
+				local done = G.keyOut(function(i) return buffer.readu8(buf, i) end, function(i, v) buffer.writeu8(buf, i, v) end, size.X, size.Y)
+				if not done then
+					pcall(function() img:Destroy() end)
+					return
+				end
+				img:WritePixelsBuffer(Vector2.new(0, 0), size, buf)
+				if gone then return end
+				for _, l in ipairs(labels) do
+					if l.Parent then l.ImageContent = Content.fromObject(img) end
+				end
+			end)
 		end)
 	end
 
@@ -3527,6 +4012,19 @@ do
 		return h
 	end
 
+	function G.logo(parent, name, x, y, size, pad)
+		local badge = G.box(parent, x, y, size, size, T.black, 0, math.max(4, math.floor(size / 5)))
+		badge.Name = name
+		badge.ClipsDescendants = true
+		local img = G.new("ImageLabel", {
+			Name = "Image", Position = UDim2.new(0, pad, 0, pad), Size = UDim2.new(0, size - pad * 2, 0, size - pad * 2),
+			BackgroundTransparency = 1, Image = G.thumb(CONFIG.CreditsDecal), ScaleType = Enum.ScaleType.Fit,
+		}, badge)
+		G.upgrade(img, CONFIG.CreditsDecal)
+		G.logos[#G.logos + 1] = img
+		return badge
+	end
+
 	function G.drag(handle, target)
 		local st = nil
 		handle.InputBegan:Connect(function(i)
@@ -3582,14 +4080,8 @@ do
 
 	function G.showTab(name)
 		S.tab = name
-		if G.pages then
-			G.pages.buttons.Visible = (name == "buttons")
-			G.pages.search.Visible = (name == "search")
-		end
-		if G.tabs then
-			G.tabs.buttons.BackgroundColor3 = name == "buttons" and T.btnOn or T.btn
-			G.tabs.search.BackgroundColor3 = name == "search" and T.btnOn or T.btn
-		end
+		for key, pg in pairs(G.pages or {}) do pg.Visible = (name == key) end
+		for key, tb in pairs(G.tabs or {}) do tb.BackgroundColor3 = name == key and T.btnOn or T.btn end
 		if name == "search" and not S.started then G.search() end
 	end
 
@@ -3706,7 +4198,7 @@ do
 		local rowW = G.pageW - 10
 		local nameW = rowW - 130
 		local f = G.new("Frame", {
-			Name = "Row_" .. it.id, Size = UDim2.new(0, rowW, 0, 46), BackgroundColor3 = T.panel,
+			Name = "Row_" .. sid(it.id), Size = UDim2.new(0, rowW, 0, 46), BackgroundColor3 = T.panel,
 			BackgroundTransparency = 0.1, BorderSizePixel = 0,
 		}, G.results)
 		corner(f, 6)
@@ -3715,16 +4207,16 @@ do
 		tl.Font = Enum.Font.GothamBold
 		corner(tl, 4)
 		G.label(f, "Dur", "", 6, 25, 40, 14, 10, T.dim, Enum.TextXAlignment.Center)
-		local nm = it.name ~= "" and it.name or ("audio " .. it.id)
+		local nm = it.name ~= "" and it.name or ("audio " .. sid(it.id))
 		G.label(f, "Name", nm, 52, 4, nameW, 18, 12, T.text)
 		local by = it.author ~= "" and (it.author .. "  -  ") or ""
-		G.label(f, "Meta", by .. plat .. "  -  " .. it.id, 52, 24, nameW, 14, 10, T.dim)
+		G.label(f, "Meta", by .. plat .. "  -  " .. sid(it.id), 52, 24, nameW, 14, 10, T.dim)
 		local play = G.btn(f, "PlayButton", "PLAY", rowW - 74, 9, 38, 28)
 		local cp = G.btn(f, "CopyButton", "ID", rowW - 34, 9, 28, 28)
 		play.TextSize = 10
 		cp.TextSize = 10
 		play.Activated:Connect(function() G.queue(it) end)
-		cp.Activated:Connect(function() flash(cp, copyText(tostring(it.id)) and "OK" or "NO") end)
+		cp.Activated:Connect(function() flash(cp, copyText(sid(it.id)) and "OK" or "NO") end)
 		local row = { it = it, plat = plat, frame = f, probed = false, gen = S.gen }
 		S.rows[#S.rows + 1] = row
 		G.paintRow(row)
@@ -3888,6 +4380,61 @@ do
 		end
 	end
 
+	function G.field(parent, name, x, y, w, placeholder)
+		local tb = G.new("TextBox", {
+			Name = name, Position = UDim2.new(0, x, 0, y), Size = UDim2.new(0, w, 0, 22), BackgroundColor3 = T.btn,
+			BorderSizePixel = 0, Text = "", PlaceholderText = placeholder, PlaceholderColor3 = T.dim, TextColor3 = T.text,
+			TextSize = 10, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, ClearTextOnFocus = false,
+			ClipsDescendants = true,
+		}, parent)
+		corner(tb, 6)
+		G.stroke(tb, T.line, 1)
+		return tb
+	end
+
+	function G.afterSites(text)
+		if gone then return end
+		if S.plat ~= "all" and S.plat ~= "audio" and S.plat ~= "catalog" and not PLAT.custom[S.plat] then S.plat = "all" end
+		S.dirty = true
+		G.buildFilter()
+		G.paintFilter()
+		if text then G.status(text) end
+	end
+
+	function G.addSite(nameText, urlText)
+		local n = trim(nameText):gsub("%s+", "-")
+		local u = trim(urlText)
+		if n == "" or u == "" then
+			G.status("Type a site name and its link first.")
+			return
+		end
+		G.status("Adding " .. n:sub(1, 20) .. " - checking the site...")
+		task.spawn(function()
+			local ok, res = pcall(PLAT.add, n .. " " .. u)
+			if ok and res then
+				G.afterSites("Added " .. n:sub(1, 20) .. ". Tap APPLY to search it.")
+			else
+				G.status("Couldn't add " .. n:sub(1, 20) .. " - see the chat message for why.")
+			end
+		end)
+	end
+
+	function G.addPreset(key)
+		G.status("Adding " .. PLAT.label(key) .. " - checking the site...")
+		task.spawn(function()
+			local ok, res = pcall(PLAT.choose, key)
+			if ok and res then
+				G.afterSites("Added " .. PLAT.label(key) .. ". Tap APPLY to search it.")
+			else
+				G.status("Couldn't add " .. PLAT.label(key) .. " - see the chat message for why.")
+			end
+		end)
+	end
+
+	function G.removeSite(name)
+		if PLAT.remove(name) then G.afterSites("Removed " .. name:sub(1, 20) .. ".") end
+	end
+
 	function G.buildFilter()
 		local fp = G.filterPanel
 		for _, c in ipairs(fp:GetChildren()) do
@@ -3949,6 +4496,31 @@ do
 			S.dirty = true
 			G.paintFilter()
 		end, "Genre_")
+		G.label(fp, "SitesTitle", "Add a site (name + search link with {q}, or just the site link)", 8, y + 4, G.pageW - 16, 14, 10, T.dim)
+		y = y + 22
+		local nw, aw = 64, 50
+		local nameBox = G.field(fp, "SiteName", 6, y, nw, "Name")
+		local urlBox = G.field(fp, "SiteUrl", 6 + nw + 4, y, G.pageW - nw - aw - 24, "https://site/search?q={q}")
+		local addBtn = G.btn(fp, "SiteAdd", "ADD", G.pageW - aw - 8, y, aw, 22)
+		addBtn.TextSize = 10
+		addBtn.Activated:Connect(function() G.addSite(nameBox.Text, urlBox.Text) end)
+		y = y + 28
+		local presets = {}
+		for _, n in ipairs(PLAT.names()) do
+			if n ~= "audio" and n ~= "catalog" and not PLAT.custom[n] then presets[#presets + 1] = { key = n, label = "+ " .. PLAT.label(n) } end
+		end
+		if #presets > 0 then
+			G.label(fp, "PresetTitle", "Quick add", 8, y, 120, 14, 10, T.dim)
+			y = G.chips(fp, y + 16, presets, function() return false end, function(k) G.addPreset(k) end, "Preset_")
+		end
+		local mine = {}
+		for _, n in ipairs(PLAT.names()) do
+			if PLAT.custom[n] then mine[#mine + 1] = { key = n, label = n:sub(1, 18) .. "  x" } end
+		end
+		if #mine > 0 then
+			G.label(fp, "SitesListTitle", "Your sites (tap one to remove it)", 8, y + 4, G.pageW - 16, 14, 10, T.dim)
+			y = G.chips(fp, y + 20, mine, function() return true end, function(k) G.removeSite(k) end, "Site_")
+		end
 		fp.CanvasSize = UDim2.new(0, 0, 0, y + 10)
 	end
 
@@ -4085,6 +4657,28 @@ do
 		end)
 	end
 
+	function G.buildCredits(cp)
+		local pw = G.pageW
+		local sc = G.new("ScrollingFrame", {
+			Name = "CreditsScroll", Size = UDim2.new(0, pw, 0, G.pageH), BackgroundTransparency = 1, BorderSizePixel = 0,
+			ScrollBarThickness = 4, CanvasSize = UDim2.new(0, 0, 0, 176),
+		}, cp)
+		G.logo(sc, "CreditsLogo", math.floor((pw - 64) / 2), 2, 64, 3)
+		local title = G.label(sc, "CreditsTitle", "CREDITS", 0, 70, pw, 20, 13, T.text, Enum.TextXAlignment.Center)
+		title.Font = Enum.Font.GothamBold
+		local r1 = G.box(sc, 0, 96, pw - 10, 34, T.panel, 0.1, 6)
+		r1.Name = "CreatedByRow"
+		G.label(r1, "CreatedBy", "Created by: " .. CONFIG.CreditsBy, 10, 0, pw - 30, 34, 12, T.text)
+		local r2 = G.box(sc, 0, 136, pw - 10, 34, T.panel, 0.1, 6)
+		r2.Name = "DiscordRow"
+		G.label(r2, "DiscordUser", "Discord user: " .. CONFIG.CreditsDiscord, 10, 0, pw - 96, 34, 12, T.text)
+		local cp2 = G.btn(r2, "CopyDiscord", "COPY", pw - 70, 5, 54, 24)
+		cp2.TextSize = 10
+		cp2.Activated:Connect(function()
+			flash(cp2, copyText(CONFIG.CreditsDiscord) and "Copied!" or "Can't copy")
+		end)
+	end
+
 	function G.build()
 		local vx, vy = G.view()
 		local W = G.clamp(vx - 20, 250, 350)
@@ -4131,19 +4725,24 @@ do
 		G.label(tb, "Label", "Buttons", 30, 0, 74, 24, 11, T.text)
 		local ts = G.btn(tabs, "TabSearch", "", 118, 4, 38, 24)
 		G.iconSearch(ts, 10, 3)
-		G.tabs = { buttons = tb, search = ts }
+		local tc = G.btn(tabs, "TabCredits", "", 160, 4, 38, 24)
+		G.logo(tc, "CreditsIcon", 9, 2, 20, 1)
+		G.tabs = { buttons = tb, search = ts, credits = tc }
 		local function page(name, vis)
 			return G.new("Frame", {
 				Name = name, Position = UDim2.new(0, 6, 0, 66), Size = UDim2.new(0, G.pageW, 0, G.pageH),
 				BackgroundTransparency = 1, ZIndex = 3, Visible = vis,
 			}, win)
 		end
-		local bp, sp = page("ButtonsPage", true), page("SearchPage", false)
-		G.pages = { buttons = bp, search = sp }
+		local bp, sp, cp = page("ButtonsPage", true), page("SearchPage", false), page("CreditsPage", false)
+		G.pages = { buttons = bp, search = sp, credits = cp }
 		G.buildButtons(bp)
 		G.buildSearch(sp)
+		G.buildCredits(cp)
+		G.clear(G.logos, CONFIG.CreditsDecal)
 		tb.Activated:Connect(function() G.showTab("buttons") end)
 		ts.Activated:Connect(function() G.showTab("search") end)
+		tc.Activated:Connect(function() G.showTab("credits") end)
 		G.drag(bar, win)
 		local tg = G.new("ImageButton", {
 			Name = "ToggleButton", Position = UDim2.new(0, vx - 56, 0, math.floor(vy / 2 - 23)), Size = UDim2.new(0, 46, 0, 46),
@@ -4324,6 +4923,7 @@ local HANDLERS = {
 	play = doPlay,
 	audio = doAudio,
 	cmds = showCmds,
+	credits = showCredits,
 	album = doAlbum,
 	skip = Q.cmdSkip,
 	queue = Q.cmdQueue,
@@ -4397,7 +4997,7 @@ pcall(function()
 	if TextChatService.ChatVersion ~= Enum.ChatVersion.TextChatService then return end
 	local folder = TextChatService:FindFirstChild("TextChatCommands") or TextChatService:WaitForChild("TextChatCommands", 5)
 	if not folder then return end
-	for _, alias in ipairs({ "/play", "/audio", "/album", "/volume", "/cmds", "/whitelist", "/blacklist", "/skip", "/queue", "/search" }) do
+	for _, alias in ipairs({ "/play", "/audio", "/album", "/volume", "/cmds", "/credits", "/whitelist", "/blacklist", "/skip", "/queue", "/search" }) do
 		local cmd = Instance.new("TextChatCommand")
 		cmd.Name = "BoomboxCmd_" .. alias:sub(2)
 		cmd.PrimaryAlias = alias
