@@ -1613,10 +1613,6 @@ local function equipTool(tool)
 	if not hum then return false end
 	UI.watch(tool)
 	if tool.Parent == getChar() then return true end
-	if UI.fly then
-		pcall(function() tool.Parent = getChar() end)
-		return true
-	end
 	pcall(function() hum:EquipTool(tool) end)
 	return true
 end
@@ -3545,7 +3541,7 @@ end
 
 do
 	local RunService = game:GetService("RunService")
-	local FLY = { on = false, tool = nil, handle = nil, angle = 0, nextFind = 0, nextParent = 0, orig = {} }
+	local FLY = { on = false, tool = nil, name = nil, handle = nil, angle = 0, nextFind = 0, nextEquip = 0, freeAt = 0, tries = 0, orig = {}, props = {} }
 	local HIDE = { on = false, list = {}, conns = {}, equipAt = -100, watched = setmetatable({}, { __mode = "k" }) }
 	local WORDS = { "boom", "music", "radio", "jukebox", "stereo", "song", "audio" }
 	local gui, flyBtn, hideBtn, flyConn
@@ -3568,6 +3564,61 @@ do
 			pcall(function() grip.C0 = c0 end)
 		end
 		FLY.orig = {}
+		for part, rec in pairs(FLY.props) do
+			pcall(function()
+				part.CanCollide = rec.cc
+				part.Massless = rec.ms
+			end)
+		end
+		FLY.props = {}
+		FLY.handle = nil
+	end
+
+	local function lighten(tool)
+		pcall(function()
+			for _, d in ipairs(tool:GetDescendants()) do
+				if d:IsA("BasePart") and FLY.props[d] == nil then
+					FLY.props[d] = { cc = d.CanCollide, ms = d.Massless }
+					d.CanCollide = false
+					d.Massless = true
+				end
+			end
+		end)
+	end
+
+	local function heldOther(char, tool)
+		for _, c in ipairs(char:GetChildren()) do
+			if c:IsA("Tool") and c ~= tool then return c end
+		end
+		return nil
+	end
+
+	local function toolNamed(name)
+		if not name then return nil end
+		local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
+		for _, box in ipairs({ getChar(), bp }) do
+			local t = box and box:FindFirstChild(name)
+			if t and t:IsA("Tool") then return t end
+		end
+		return nil
+	end
+
+	local function flyTarget()
+		local t = toolNamed(FLY.name) or findBoombox()
+		if t then return t end
+		local char = getChar()
+		if char then
+			for _, c in ipairs(char:GetChildren()) do
+				if c:IsA("Tool") then return c end
+			end
+		end
+		return nil
+	end
+
+	local function holdTool(tool)
+		local hum = getHum()
+		if not hum then return false end
+		return pcall(function() hum:EquipTool(tool) end)
 	end
 
 	local function flyStep(dt)
@@ -3580,22 +3631,37 @@ do
 		if not tool or not tool.Parent then
 			if now < FLY.nextFind then return end
 			FLY.nextFind = now + 0.5
-			tool = findBoombox()
+			tool = flyTarget()
 			FLY.tool, FLY.handle = tool, nil
 			if not tool then return end
+			FLY.name = tool.Name
 			UI.watch(tool)
 		end
 		if tool.Parent ~= char then
-			if now < FLY.nextParent then return end
-			FLY.nextParent = now + 0.25
-			pcall(function() tool.Parent = char end)
+			if FLY.handle then releaseGrips() end
+			if heldOther(char, tool) then
+				FLY.freeAt = now + 0.6
+				FLY.tries = 0
+				return
+			end
+			if now < FLY.freeAt or now < FLY.nextEquip then return end
+			FLY.tries = FLY.tries + 1
+			if FLY.tries > 6 then
+				FLY.tries = 0
+				FLY.nextEquip = now + 10
+				return
+			end
+			FLY.nextEquip = now + 0.75
+			holdTool(tool)
 			return
 		end
+		FLY.tries = 0
 		local handle = FLY.handle
 		if not handle or handle.Parent ~= tool then
 			handle = tool:FindFirstChild("Handle") or tool:FindFirstChildWhichIsA("BasePart")
 			FLY.handle = handle
 			if not handle then return end
+			lighten(tool)
 		end
 		local grip, hand = gripOf(char, handle)
 		if not grip then return end
@@ -3611,15 +3677,17 @@ do
 	local function setFly(on)
 		if on == FLY.on then return true end
 		if on then
-			local tool = findBoombox()
+			FLY.name = nil
+			local tool = flyTarget()
 			if not tool then
 				note("I need boombox.")
 				return false
 			end
 			FLY.on, UI.fly = true, true
-			FLY.tool, FLY.handle, FLY.nextParent = tool, nil, 0
+			FLY.name = tool.Name
+			FLY.tool, FLY.handle, FLY.nextEquip, FLY.freeAt, FLY.tries = tool, nil, 0, 0, 0
 			UI.watch(tool)
-			if tool.Parent ~= getChar() then pcall(function() tool.Parent = getChar() end) end
+			if tool.Parent ~= getChar() then holdTool(tool) end
 			flyConn = RunService.Heartbeat:Connect(function(dt)
 				local ok, err = pcall(flyStep, dt)
 				if not ok then FLY.err = err end
