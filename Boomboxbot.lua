@@ -36,6 +36,7 @@ local CONFIG = {
 	GuiProbeMax = 60,
 	BackgroundDecal = 5252447904,
 	CreditsDecal = 74448039412334,
+	GoogleDecal = 0,
 	CreditsBy = "Sofi",
 	CreditsDiscord = "sofiakira",
 }
@@ -3744,8 +3745,8 @@ do
 	}
 
 	local G = {}
-	local S = { text = "", plat = "all", ftype = "any", genre = nil, gen = 0, rows = {}, seen = {}, nextPage = {}, doneP = {},
-		failP = {}, pending = 0, probeQ = {}, probeCount = 0, workers = 0, started = false, dirty = false, open = false, tab = "buttons", q = "" }
+	local S = { text = "", plats = {}, types = {}, genres = {}, src = {}, gen = 0, rows = {}, seen = {}, nextPage = {}, doneP = {},
+		failP = {}, pending = 0, probeQ = {}, probeCount = 0, workers = 0, started = false, dirty = false, open = false, tab = "buttons" }
 	local T = {
 		bg = Color3.fromRGB(20, 20, 22),
 		panel = Color3.fromRGB(32, 32, 35),
@@ -3771,7 +3772,8 @@ do
 	G.logos = {}
 	G.CAP = 200
 	G.dragAt = -100
-	G.DEFAULTQ = { any = "music", sfx = "sfx", music = "music", song = "song", long = "1 hour" }
+	G.DEFAULTQ = { sfx = "sfx", short = "short sound", music = "music", song = "song", long = "1 hour" }
+	G.MAXGENRES = 4
 
 	local function corner(obj, r)
 		pcall(function()
@@ -4012,16 +4014,16 @@ do
 		return h
 	end
 
-	function G.logo(parent, name, x, y, size, pad)
+	function G.logo(parent, name, x, y, size, pad, id)
 		local badge = G.box(parent, x, y, size, size, T.black, 0, math.max(4, math.floor(size / 5)))
 		badge.Name = name
 		badge.ClipsDescendants = true
 		local img = G.new("ImageLabel", {
 			Name = "Image", Position = UDim2.new(0, pad, 0, pad), Size = UDim2.new(0, size - pad * 2, 0, size - pad * 2),
-			BackgroundTransparency = 1, Image = G.thumb(CONFIG.CreditsDecal), ScaleType = Enum.ScaleType.Fit,
+			BackgroundTransparency = 1, Image = G.thumb(id or CONFIG.CreditsDecal), ScaleType = Enum.ScaleType.Fit,
 		}, badge)
-		G.upgrade(img, CONFIG.CreditsDecal)
-		G.logos[#G.logos + 1] = img
+		G.upgrade(img, id or CONFIG.CreditsDecal)
+		if not id then G.logos[#G.logos + 1] = img end
 		return badge
 	end
 
@@ -4091,8 +4093,11 @@ do
 		if G.toggle then G.toggle.Visible = not on end
 	end
 
-	function G.platforms()
-		if S.plat ~= "all" and (S.plat == "audio" or S.plat == "catalog" or PLAT.custom[S.plat]) then return { S.plat } end
+	function G.known(n)
+		return n == "audio" or n == "catalog" or PLAT.custom[n] ~= nil
+	end
+
+	function G.allPlatforms()
 		local out = { "audio", "catalog" }
 		local extra = {}
 		for n in pairs(PLAT.custom) do extra[#extra + 1] = n end
@@ -4101,30 +4106,99 @@ do
 		return out
 	end
 
-	function G.query()
-		local parts = {}
+	function G.has(list, k)
+		for _, v in ipairs(list) do
+			if v == k then return true end
+		end
+		return false
+	end
+
+	function G.flip(list, k, max)
+		for i, v in ipairs(list) do
+			if v == k then
+				table.remove(list, i)
+				return true
+			end
+		end
+		if max and #list >= max then return false end
+		list[#list + 1] = k
+		return true
+	end
+
+	function G.prune()
+		for i = #S.plats, 1, -1 do
+			if not G.known(S.plats[i]) then table.remove(S.plats, i) end
+		end
+	end
+
+	function G.platforms()
+		local all = G.allPlatforms()
+		if #S.plats == 0 then return all end
+		local out = {}
+		for _, n in ipairs(all) do
+			if G.has(S.plats, n) then out[#out + 1] = n end
+		end
+		if #out == 0 then return all end
+		return out
+	end
+
+	function G.queries()
 		local text = trim(S.text)
-		if text ~= "" then parts[1] = text end
-		if S.genre then parts[#parts + 1] = S.genre end
-		if #parts > 0 then return table.concat(parts, " ") end
-		return G.DEFAULTQ[S.ftype] or "music"
+		local out = {}
+		if #S.genres > 0 then
+			for _, g in ipairs(S.genres) do out[#out + 1] = trim(text .. " " .. g) end
+		elseif text ~= "" then
+			out[1] = text
+		else
+			local seen = {}
+			for _, t in ipairs(S.types) do
+				local q = G.DEFAULTQ[t]
+				if q and not seen[q] then
+					seen[q] = true
+					out[#out + 1] = q
+				end
+			end
+			if #out == 0 then out[1] = "music" end
+		end
+		return out
+	end
+
+	function G.sources()
+		local out = {}
+		local qs = G.queries()
+		for _, p in ipairs(G.platforms()) do
+			for _, q in ipairs(qs) do out[#out + 1] = { key = p .. "|" .. q, plat = p, q = q } end
+		end
+		return out
 	end
 
 	function G.typeOk(it)
-		local f = S.ftype
-		if f == "any" then return "yes" end
-		if f == "music" then
-			local k = K.of(it)
-			if k then return k == "sfx" and "no" or "yes" end
-			if K.has(it, K.sfx) then return "no" end
-			return "maybe"
+		if #S.types == 0 then return "yes" end
+		local best = "no"
+		for _, f in ipairs(S.types) do
+			local r
+			if f == "music" then
+				local k = K.of(it)
+				if k then
+					r = (k == "sfx") and "no" or "yes"
+				elseif K.has(it, K.sfx) then
+					r = "no"
+				else
+					r = "maybe"
+				end
+			else
+				r = K.match(it, f)
+			end
+			if r == "yes" then return "yes" end
+			if r == "maybe" then best = "maybe" end
 		end
-		return K.match(it, f)
+		return best
 	end
 
 	function G.filterText()
 		local blocked = #AUTH.list > 0 and (" | Blocked: " .. #AUTH.list) or ""
-		return "Platform: " .. S.plat .. " | Type: " .. S.ftype .. " | Genre: " .. (S.genre or "any") .. blocked
+		local function show(list, none) return #list > 0 and table.concat(list, ", ") or none end
+		return "Platform: " .. show(S.plats, "all") .. " | Type: " .. show(S.types, "any") .. " | Genre: " .. show(S.genres, "any") .. blocked
 	end
 
 	function G.paintRow(row)
@@ -4149,8 +4223,8 @@ do
 		more.Position = UDim2.new(0, 0, 0, y)
 		more.Visible = S.started and #S.rows > 0
 		local left = false
-		for _, p in ipairs(G.platforms()) do
-			if not S.doneP[p] then left = true end
+		for _, src in ipairs(S.src) do
+			if not S.doneP[src.key] then left = true end
 		end
 		more.Text = (left and #S.rows < G.CAP) and "LOAD MORE" or "NO MORE RESULTS"
 		G.results.CanvasSize = UDim2.new(0, 0, 0, y + 34)
@@ -4239,7 +4313,13 @@ do
 			text = text .. " so far - searching..."
 		else
 			local bad = {}
-			for p in pairs(S.failP) do bad[#bad + 1] = p end
+			local badSeen = {}
+			for _, src in ipairs(S.src) do
+				if S.failP[src.key] and not badSeen[src.plat] then
+					badSeen[src.plat] = true
+					bad[#bad + 1] = src.plat
+				end
+			end
 			table.sort(bad)
 			if n == 0 then text = "No results" end
 			if #bad > 0 then text = text .. " - no answer from " .. table.concat(bad, ", ") end
@@ -4248,18 +4328,19 @@ do
 		G.status(text)
 	end
 
-	function G.loadPlat(gen, plat, q)
+	function G.loadPlat(gen, src)
+		local plat, q, key = src.plat, src.q, src.key
 		local shown, tries = 0, 0
-		while tries < 3 and shown < 8 and not S.doneP[plat] do
+		while tries < 3 and shown < 8 and not S.doneP[key] do
 			tries = tries + 1
-			local page = S.nextPage[plat] or 0
+			local page = S.nextPage[key] or 0
 			local ok, got, _, hid = pcall(getItems, q, page * G.PAGE, G.PAGE, plat)
 			if not ok or type(got) ~= "table" then got, hid = {}, 0 end
 			hid = hid or 0
 			if gen ~= S.gen or gone then return end
-			S.nextPage[plat] = page + 1
-			if #got + hid < G.PAGE then S.doneP[plat] = true end
-			if #got + hid == 0 and page == 0 then S.failP[plat] = true end
+			S.nextPage[key] = page + 1
+			if #got + hid < G.PAGE then S.doneP[key] = true end
+			if #got + hid == 0 and page == 0 then S.failP[key] = true end
 			for i, e in ipairs(got) do
 				local it = e.item
 				if it and it.id and not S.seen[it.id] and #S.rows < G.CAP and G.typeOk(it) ~= "no" then
@@ -4278,11 +4359,11 @@ do
 		end
 	end
 
-	function G.launch(plats, gen)
-		S.pending = #plats
-		for _, plat in ipairs(plats) do
+	function G.launch(srcs, gen)
+		S.pending = #srcs
+		for _, src in ipairs(srcs) do
 			task.spawn(function()
-				pcall(G.loadPlat, gen, plat, S.q)
+				pcall(G.loadPlat, gen, src)
 				if gen ~= S.gen or gone then return end
 				S.pending = S.pending - 1
 				G.layout()
@@ -4293,27 +4374,29 @@ do
 
 	function G.search()
 		if G.input then S.text = G.input.Text end
+		G.prune()
+		G.paintFilter()
 		S.gen = S.gen + 1
 		S.started = true
 		for _, row in ipairs(S.rows) do pcall(function() row.frame:Destroy() end) end
 		S.rows, S.seen, S.nextPage, S.doneP, S.failP, S.probeQ = {}, {}, {}, {}, {}, {}
 		S.probeCount = 0
-		S.q = G.query()
+		S.src = G.sources()
 		G.layout()
 		local plats = G.platforms()
 		G.status("Searching " .. #plats .. " platform" .. (#plats == 1 and "" or "s") .. "...")
-		G.launch(plats, S.gen)
+		G.launch(S.src, S.gen)
 	end
 
 	function G.more()
 		if S.pending > 0 or #S.rows >= G.CAP then return end
-		local plats = {}
-		for _, p in ipairs(G.platforms()) do
-			if not S.doneP[p] then plats[#plats + 1] = p end
+		local srcs = {}
+		for _, src in ipairs(S.src) do
+			if not S.doneP[src.key] then srcs[#srcs + 1] = src end
 		end
-		if #plats == 0 then return end
+		if #srcs == 0 then return end
 		G.status("Loading more...")
-		G.launch(plats, S.gen)
+		G.launch(srcs, S.gen)
 	end
 
 	function G.chips(parent, y, items, isOn, onPick, prefix)
@@ -4342,8 +4425,9 @@ do
 
 	function G.paintFilter()
 		if not G.filterBtn then return end
-		local active = S.plat ~= "all" or S.ftype ~= "any" or S.genre ~= nil
-		G.filterBtn.BackgroundColor3 = active and T.btnOn or T.btn
+		local n = #S.plats + #S.types + #S.genres
+		G.filterBtn.BackgroundColor3 = n > 0 and T.btnOn or T.btn
+		if G.filterCount then G.filterCount.Text = n > 0 and tostring(n) or "" end
 	end
 
 	function G.dropBlocked()
@@ -4394,7 +4478,7 @@ do
 
 	function G.afterSites(text)
 		if gone then return end
-		if S.plat ~= "all" and S.plat ~= "audio" and S.plat ~= "catalog" and not PLAT.custom[S.plat] then S.plat = "all" end
+		G.prune()
 		S.dirty = true
 		G.buildFilter()
 		G.paintFilter()
@@ -4444,26 +4528,34 @@ do
 		local reset = G.btn(fp, "ResetButton", "RESET", 80, 6, 60, 22)
 		apply.Activated:Connect(function() G.closeFilter(true) end)
 		reset.Activated:Connect(function()
-			S.plat, S.ftype, S.genre, S.dirty = "all", "any", nil, true
+			S.plats, S.types, S.genres, S.dirty = {}, {}, {}, true
 			G.buildFilter()
 			G.paintFilter()
 		end)
 		local y = 34
-		G.label(fp, "PlatformTitle", "Platform", 8, y, 120, 14, 10, T.dim)
+		G.label(fp, "PlatformTitle", "Platform (tap several to combine)", 8, y, G.pageW - 16, 14, 10, T.dim)
 		local plats = { { key = "all", label = "All" }, { key = "audio", label = "Roblox audio" }, { key = "catalog", label = "Catalog" } }
 		local extra = {}
 		for n in pairs(PLAT.custom) do extra[#extra + 1] = n end
 		table.sort(extra)
 		for _, n in ipairs(extra) do plats[#plats + 1] = { key = n, label = n } end
-		y = G.chips(fp, y + 16, plats, function(k) return S.plat == k end, function(k)
-			S.plat, S.dirty = k, true
+		y = G.chips(fp, y + 16, plats, function(k)
+			if k == "all" then return #S.plats == 0 end
+			return G.has(S.plats, k)
+		end, function(k)
+			if k == "all" then S.plats = {} else G.flip(S.plats, k) end
+			S.dirty = true
 			G.paintFilter()
 		end, "Plat_")
-		G.label(fp, "TypeTitle", "Type", 8, y + 4, 120, 14, 10, T.dim)
-		local types = { { key = "any", label = "Any" }, { key = "sfx", label = "SFX" }, { key = "music", label = "Music" },
-			{ key = "song", label = "Song" }, { key = "long", label = "Long" } }
-		y = G.chips(fp, y + 20, types, function(k) return S.ftype == k end, function(k)
-			S.ftype, S.dirty = k, true
+		G.label(fp, "TypeTitle", "Type (tap several to combine)", 8, y + 4, G.pageW - 16, 14, 10, T.dim)
+		local types = { { key = "any", label = "Any" }, { key = "sfx", label = "SFX" }, { key = "short", label = "Short" },
+			{ key = "music", label = "Music" }, { key = "song", label = "Song" }, { key = "long", label = "Long" } }
+		y = G.chips(fp, y + 20, types, function(k)
+			if k == "any" then return #S.types == 0 end
+			return G.has(S.types, k)
+		end, function(k)
+			if k == "any" then S.types = {} else G.flip(S.types, k) end
+			S.dirty = true
 			G.paintFilter()
 		end, "Type_")
 		G.label(fp, "AuthorTitle", "Blocked authors (tap one to unblock)", 8, y + 4, G.pageW - 16, 14, 10, T.dim)
@@ -4488,11 +4580,19 @@ do
 			for _, name in ipairs(AUTH.list) do blocked[#blocked + 1] = { key = name, label = name:sub(1, 18) .. "  x" } end
 			y = G.chips(fp, y, blocked, function() return true end, function(k) G.unblockAuthor(k) end, "Author_")
 		end
-		G.label(fp, "GenreTitle", "Genre", 8, y + 4, 120, 14, 10, T.dim)
+		G.label(fp, "GenreTitle", "Genre (up to " .. G.MAXGENRES .. ")", 8, y + 4, G.pageW - 16, 14, 10, T.dim)
 		local genres = { { key = "any", label = "Any" } }
 		for _, g in ipairs(GENRES) do genres[#genres + 1] = { key = g, label = g } end
-		y = G.chips(fp, y + 20, genres, function(k) return (S.genre or "any") == k end, function(k)
-			S.genre = (k ~= "any") and k or nil
+		y = G.chips(fp, y + 20, genres, function(k)
+			if k == "any" then return #S.genres == 0 end
+			return G.has(S.genres, k)
+		end, function(k)
+			if k == "any" then
+				S.genres = {}
+			elseif not G.flip(S.genres, k, G.MAXGENRES) then
+				G.status("Pick up to " .. G.MAXGENRES .. " genres at a time - tap one to drop it first.")
+				return
+			end
 			S.dirty = true
 			G.paintFilter()
 		end, "Genre_")
@@ -4617,8 +4717,11 @@ do
 		local go = G.btn(sp, "SearchGo", "", pw - 72, 0, 34, 28)
 		G.iconSearch(go, 8, 5)
 		local fb = G.btn(sp, "FilterButton", "", pw - 34, 0, 34, 28)
-		G.iconFilter(fb, 8, 7)
+		G.iconFilter(fb, 6, 7)
 		G.filterBtn = fb
+		local fc = G.label(fb, "FilterCount", "", 22, 12, 12, 14, 10, T.text, Enum.TextXAlignment.Center)
+		fc.Font = Enum.Font.GothamBold
+		G.filterCount = fc
 		G.statusLabel = G.label(sp, "Status", "", 0, 31, pw, 14, 10, T.dim)
 		local results = G.new("ScrollingFrame", {
 			Name = "Results", Position = UDim2.new(0, 0, 0, 48), Size = UDim2.new(0, pw, 0, G.pageH - 48),
@@ -4655,6 +4758,436 @@ do
 				G.search()
 			end
 		end)
+	end
+
+	G.GUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0"
+	G.ggen, G.gtyping, G.gquiet, G.rgen = 0, 0, 0, 0
+	G.GROWS = 20
+	G.grows = {}
+
+	function G.gget(url)
+		task.wait()
+		if not httpReq then return nil, 0 end
+		local ok, res = pcall(httpReq, { Url = url, Method = "GET", Headers = {
+			["User-Agent"] = G.GUA, Accept = "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+			["Accept-Language"] = "en-US,en;q=0.9", Cookie = "CONSENT=YES+cb; SOCS=CAI" } })
+		if not ok or type(res) ~= "table" then return nil, 0 end
+		local code = tonumber(res.StatusCode) or 0
+		if code < 200 or code >= 300 or type(res.Body) ~= "string" then return nil, code end
+		return res.Body, code
+	end
+
+	function G.gentity(s)
+		s = tostring(s):gsub("&amp;", "&"):gsub("&quot;", '"'):gsub("&lt;", "<"):gsub("&gt;", ">"):gsub("&nbsp;", " "):gsub("&apos;", "'")
+		s = s:gsub("&#x(%x+);", function(h)
+			local ok, ch = pcall(utf8.char, tonumber(h, 16))
+			return ok and ch or " "
+		end)
+		s = s:gsub("&#(%d+);", function(d)
+			local ok, ch = pcall(utf8.char, tonumber(d))
+			return ok and ch or " "
+		end)
+		return s
+	end
+
+	function G.gtext(html)
+		local s = tostring(html):gsub("<[^>]*>", " ")
+		return clean(G.gentity(s))
+	end
+
+	function G.gunescape(s)
+		s = s:gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end)
+		return s
+	end
+
+	function G.gurl(href)
+		href = G.gentity(href)
+		local q = href:match("^/url%?q=([^&]+)") or href:match("^/url%?.-[&?]url=([^&]+)")
+		if q then href = G.gunescape(q) end
+		if not href:match("^https?://") then return nil end
+		local host = href:match("^https?://([^/%?#]+)") or ""
+		if host:find("google%.") or host:find("gstatic%.") or host:find("googleusercontent%.") then return nil end
+		return href
+	end
+
+	function G.gparse(body)
+		local blocks = {}
+		for s, attrs, inner, e in tostring(body):gmatch("()<[aA]%s([^>]-)>(.-)</[aA]>()") do
+			local h3 = inner:match("<[hH]3[^>]*>(.-)</[hH]3>")
+			if h3 then blocks[#blocks + 1] = { s = s, e = e, attrs = attrs, title = G.gtext(h3) } end
+		end
+		local out, seen = {}, {}
+		for i, b in ipairs(blocks) do
+			local href = b.attrs:match("[hH][rR][eE][fF]%s*=%s*\"([^\"]*)\"")
+			local url = href and G.gurl(href)
+			if url and b.title ~= "" and not seen[url] and #out < G.GROWS then
+				seen[url] = true
+				local stop = blocks[i + 1] and blocks[i + 1].s or (b.e + 2500)
+				local seg = body:sub(b.e, math.min(stop, b.e + 2500))
+				seg = seg:gsub("<[sS][cC][rR][iI][pP][tT].-</[sS][cC][rR][iI][pP][tT]>", " "):gsub("<[sS][tT][yY][lL][eE].-</[sS][tT][yY][lL][eE]>", " ")
+				local snip = ""
+				for tx in seg:gmatch(">([^<]+)<") do
+					tx = clean(G.gentity(tx))
+					if #tx >= 40 and #tx <= 320 and #tx > #snip and tx ~= b.title then snip = tx end
+				end
+				out[#out + 1] = { title = b.title:sub(1, 90), url = url, snip = snip }
+			end
+		end
+		return out
+	end
+
+	function G.dparse(body)
+		local snips = {}
+		for inner in tostring(body):gmatch("<[aA][^>]-result__snippet[^>]*>(.-)</[aA]>") do snips[#snips + 1] = G.gtext(inner) end
+		local out, seen, n = {}, {}, 0
+		for attrs, inner in tostring(body):gmatch("<[aA]%s([^>]-result__a[%s\"][^>]-)>(.-)</[aA]>") do
+			n = n + 1
+			local href = attrs:match("[hH][rR][eE][fF]%s*=%s*\"([^\"]*)\"")
+			if href then
+				href = G.gentity(href)
+				local real = href:match("uddg=([^&]+)")
+				if real then
+					href = G.gunescape(real)
+				elseif href:find("^//") then
+					href = "https:" .. href
+				end
+				local title = G.gtext(inner)
+				if href:match("^https?://") and title ~= "" and not seen[href] and #out < G.GROWS then
+					seen[href] = true
+					out[#out + 1] = { title = title:sub(1, 90), url = href, snip = (snips[n] or ""):sub(1, 300) }
+				end
+			end
+		end
+		return out
+	end
+
+	function G.gblocked(body)
+		local low = tostring(body):lower()
+		return low:find("enablejs", 1, true) ~= nil or low:find("/sorry/", 1, true) ~= nil or low:find("unusual traffic", 1, true) ~= nil
+			or low:find("consent.google.com", 1, true) ~= nil or low:find("before you continue", 1, true) ~= nil
+	end
+
+	function G.gsuggest(q)
+		local body = G.gget("https://suggestqueries.google.com/complete/search?client=firefox&hl=en&q=" .. HttpService:UrlEncode(q))
+		local out = {}
+		if not body then return out end
+		local data = decode(body)
+		if type(data) == "table" and type(data[2]) == "table" then
+			for _, s in ipairs(data[2]) do
+				if type(s) == "string" and #out < 5 then out[#out + 1] = clean(s):sub(1, 60) end
+			end
+		end
+		return out
+	end
+
+	function G.glink(q)
+		return "https://www.google.com/search?q=" .. HttpService:UrlEncode(q)
+	end
+
+	function G.gfind(q)
+		local enc = HttpService:UrlEncode(q)
+		local blocked = false
+		local tries = {
+			"https://www.google.com/search?q=" .. enc .. "&hl=en&num=10&udm=14",
+			"https://www.google.com/search?q=" .. enc .. "&hl=en&num=10&gbv=1",
+		}
+		for _, url in ipairs(tries) do
+			local body = G.gget(url)
+			if body then
+				local list = G.gparse(body)
+				if #list > 0 then return list, "Google", false end
+				if G.gblocked(body) then
+					blocked = true
+					break
+				end
+			end
+		end
+		local body = G.gget("https://html.duckduckgo.com/html/?q=" .. enc)
+		if body then
+			local list = G.dparse(body)
+			if #list > 0 then return list, "DuckDuckGo", blocked end
+		end
+		return {}, nil, blocked
+	end
+
+	function G.gcut(body, tag)
+		local out, pos = {}, 1
+		local low = body:lower()
+		while true do
+			local a = low:find("<" .. tag, pos, true)
+			if not a then break end
+			local _, e = low:find("</" .. tag .. ">", a, true)
+			out[#out + 1] = body:sub(pos, a - 1)
+			if not e then
+				pos = #body + 1
+				break
+			end
+			pos = e + 1
+		end
+		out[#out + 1] = body:sub(pos)
+		return table.concat(out, " ")
+	end
+
+	function G.greadable(body)
+		body = tostring(body)
+		local title = body:match("<[tT][iI][tT][lL][eE][^>]*>(.-)</[tT][iI][tT][lL][eE]>")
+		title = title and G.gtext(title) or ""
+		for _, tag in ipairs({ "head", "script", "style", "noscript", "svg", "nav", "footer", "form", "iframe", "aside", "button" }) do
+			body = G.gcut(body, tag)
+		end
+		body = body:gsub("<[bB][rR][^>]*>", "\n"):gsub("</[pP]>", "\n"):gsub("</[hH]%d>", "\n"):gsub("</[lL][iI]>", "\n"):gsub("</[dD][iI][vV]>", "\n")
+		body = body:gsub("<[^>]*>", " ")
+		body = G.gentity(body)
+		local lines = {}
+		for line in body:gmatch("[^\n]+") do
+			line = trim((line:gsub("%s+", " ")))
+			if #line > 0 then lines[#lines + 1] = line end
+		end
+		local keep, last = {}, nil
+		for i, line in ipairs(lines) do
+			local nextLen = lines[i + 1] and #lines[i + 1] or 0
+			if (#line >= 30 or (#line >= 4 and nextLen >= 60)) and line ~= last then
+				keep[#keep + 1] = line
+				last = line
+			end
+		end
+		local text = table.concat(keep, "\n")
+		if #text > 9000 then text = text:sub(1, 9000) .. "..." end
+		return title, text
+	end
+
+	function G.gstatus(text)
+		if G.gstatusLabel then G.gstatusLabel.Text = text end
+	end
+
+	function G.gclear()
+		for _, r in ipairs(G.grows) do pcall(function() r:Destroy() end) end
+		G.grows = {}
+		if G.gresults then G.gresults.CanvasSize = UDim2.new(0, 0, 0, 0) end
+	end
+
+	function G.gdomain(url)
+		return ((url:match("^https?://([^/%?#]+)") or url):gsub("^www%.", ""))
+	end
+
+	function G.gsetReader(text)
+		local per = math.max(16, math.floor((G.pageW - 28) / 6.2))
+		local lines = 0
+		for para in (text .. "\n"):gmatch("(.-)\n") do
+			lines = lines + math.max(1, math.ceil(#para / per))
+		end
+		local h = lines * 14 + 12
+		G.rtext.Text = text
+		G.rtext.Size = UDim2.new(0, G.pageW - 24, 0, h)
+		G.rbody.CanvasSize = UDim2.new(0, 0, 0, h + 8)
+		G.rbody.CanvasPosition = Vector2.new(0, 0)
+	end
+
+	function G.gread(r)
+		G.rgen = G.rgen + 1
+		local gen = G.rgen
+		G.greader.Visible = true
+		G.rtitle.Text = r.title
+		G.rfull = ""
+		G.gsetReader("Loading " .. G.gdomain(r.url) .. "...")
+		task.spawn(function()
+			local body = G.gget(r.url)
+			if gen ~= G.rgen or gone then return end
+			if not body then
+				G.gsetReader("I couldn't open that page. Some sites block scripts. Tap BACK, then LINK to copy its address and open it in your browser.")
+				return
+			end
+			local title, text = G.greadable(body)
+			if #text < 80 then
+				G.gsetReader("This page shows no readable text to scripts - it most likely needs JavaScript. Tap BACK, then LINK to copy its address.")
+				return
+			end
+			if title ~= "" then G.rtitle.Text = title:sub(1, 60) end
+			G.rfull = text
+			G.gsetReader(text)
+		end)
+	end
+
+	function G.gaddRow(r, i)
+		local rowW = G.pageW - 10
+		local textW = rowW - 70
+		local f = G.new("Frame", {
+			Name = "GRow_" .. i, Position = UDim2.new(0, 0, 0, (i - 1) * 74), Size = UDim2.new(0, rowW, 0, 70),
+			BackgroundColor3 = T.panel, BackgroundTransparency = 0.1, BorderSizePixel = 0,
+		}, G.gresults)
+		corner(f, 6)
+		G.label(f, "Title", r.title, 8, 4, textW, 16, 12, T.text).Font = Enum.Font.GothamBold
+		G.label(f, "Url", G.gdomain(r.url), 8, 21, textW, 12, 9, T.dim)
+		local sn = G.label(f, "Snippet", r.snip ~= "" and r.snip or "", 8, 35, textW, 30, 10, T.dim)
+		sn.TextWrapped = true
+		sn.TextYAlignment = Enum.TextYAlignment.Top
+		local rd = G.btn(f, "ReadButton", "READ", rowW - 58, 6, 52, 28)
+		local lk = G.btn(f, "LinkButton", "LINK", rowW - 58, 38, 52, 26)
+		rd.TextSize = 10
+		lk.TextSize = 10
+		rd.Activated:Connect(function() G.gread(r) end)
+		lk.Activated:Connect(function() flash(lk, copyText(r.url) and "Copied!" or "Can't copy") end)
+		G.grows[#G.grows + 1] = f
+	end
+
+	function G.gshow(q, list, engine, blocked)
+		G.gclear()
+		for i, r in ipairs(list) do G.gaddRow(r, i) end
+		G.gresults.CanvasSize = UDim2.new(0, 0, 0, #list * 74 + 4)
+		if engine == "Google" then
+			G.gstatus(#list .. " Google results. READ opens a page here, LINK copies its address.")
+		elseif engine then
+			G.gstatus("Google won't show results to scripts (it needs JavaScript), so these " .. #list .. " are from " .. engine .. ". READ opens a page here, LINK copies it.")
+		else
+			G.gstatus("No results. " .. (blocked and "Google blocked the script and" or "I couldn't reach Google and") .. " the backup search didn't answer. COPY LINK gives you the Google address to open in your browser.")
+		end
+	end
+
+	function G.gsearch(q)
+		q = trim(q or "")
+		G.gtyping = G.gtyping + 1
+		if G.gsug then G.gsug.Visible = false end
+		if q == "" then
+			G.gstatus("Type something to search.")
+			return
+		end
+		G.ggen = G.ggen + 1
+		local gen = G.ggen
+		G.gclear()
+		G.gstatus("Searching Google for \"" .. q:sub(1, 40) .. "\"...")
+		task.spawn(function()
+			local list, engine, blocked = G.gfind(q)
+			if gen ~= G.ggen or gone then return end
+			G.gshow(q, list, engine, blocked)
+		end)
+	end
+
+	function G.gsuggestShow(list)
+		local sf = G.gsug
+		for _, c in ipairs(sf:GetChildren()) do
+			if c:IsA("TextButton") then c:Destroy() end
+		end
+		if #list == 0 then
+			sf.Visible = false
+			return
+		end
+		sf.Size = UDim2.new(0, G.pageW, 0, #list * 24 + 4)
+		for i, text in ipairs(list) do
+			local b = G.btn(sf, "Sug_" .. i, text, 4, 2 + (i - 1) * 24, G.pageW - 8, 22)
+			b.TextXAlignment = Enum.TextXAlignment.Left
+			b.TextSize = 11
+			b.Activated:Connect(function()
+				G.gquiet = os.clock() + 1
+				G.gbox.Text = text
+				G.gsearch(text)
+			end)
+		end
+		sf.Visible = true
+	end
+
+	function G.buildGoogle(gp)
+		local pw = G.pageW
+		local box = G.new("TextBox", {
+			Name = "GoogleBox", Position = UDim2.new(0, 0, 0, 0), Size = UDim2.new(0, pw - 114, 0, 28), BackgroundColor3 = T.btn,
+			BorderSizePixel = 0, Text = "", PlaceholderText = "Search Google...", PlaceholderColor3 = T.dim, TextColor3 = T.text,
+			TextSize = 12, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, ClearTextOnFocus = false,
+			ClipsDescendants = true,
+		}, gp)
+		corner(box, 6)
+		G.stroke(box, T.line, 1)
+		pcall(function()
+			local pad = Instance.new("UIPadding")
+			pad.PaddingLeft = UDim.new(0, 8)
+			pad.Parent = box
+		end)
+		G.gbox = box
+		local go = G.btn(gp, "GoogleGo", "", pw - 110, 0, 34, 28)
+		G.iconSearch(go, 8, 5)
+		local lk = G.btn(gp, "GoogleLink", "COPY LINK", pw - 72, 0, 72, 28)
+		lk.TextSize = 9
+		local st = G.label(gp, "GoogleStatus", "Type words and tap the magnifier.", 0, 31, pw, 26, 10, T.dim)
+		st.TextWrapped = true
+		st.TextYAlignment = Enum.TextYAlignment.Top
+		G.gstatusLabel = st
+		G.gresults = G.new("ScrollingFrame", {
+			Name = "GoogleResults", Position = UDim2.new(0, 0, 0, 60), Size = UDim2.new(0, pw, 0, G.pageH - 60),
+			BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 4,
+		}, gp)
+		local sug = G.new("Frame", {
+			Name = "GoogleSuggest", Position = UDim2.new(0, 0, 0, 30), Size = UDim2.new(0, pw, 0, 0),
+			BackgroundColor3 = Color3.fromRGB(18, 18, 20), BackgroundTransparency = 0.02, BorderSizePixel = 0, Visible = false, ZIndex = 8,
+		}, gp)
+		corner(sug, 8)
+		G.stroke(sug, T.line, 1)
+		G.gsug = sug
+		local rd = G.new("Frame", {
+			Name = "GoogleReader", Position = UDim2.new(0, 0, 0, 0), Size = UDim2.new(0, pw, 0, G.pageH),
+			BackgroundColor3 = Color3.fromRGB(18, 18, 20), BackgroundTransparency = 0.02, BorderSizePixel = 0, Visible = false, ZIndex = 9,
+		}, gp)
+		corner(rd, 8)
+		G.stroke(rd, T.line, 1)
+		G.greader = rd
+		local back = G.btn(rd, "ReaderBack", "BACK", 6, 6, 52, 22)
+		local cpy = G.btn(rd, "ReaderCopy", "COPY TEXT", 62, 6, 76, 22)
+		back.TextSize = 10
+		cpy.TextSize = 10
+		G.rtitle = G.label(rd, "ReaderTitle", "", 144, 6, pw - 150, 22, 10, T.text)
+		G.rbody = G.new("ScrollingFrame", {
+			Name = "ReaderBody", Position = UDim2.new(0, 6, 0, 32), Size = UDim2.new(0, pw - 12, 0, G.pageH - 38),
+			BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 4,
+		}, rd)
+		G.rtext = G.new("TextLabel", {
+			Name = "ReaderText", Position = UDim2.new(0, 0, 0, 0), Size = UDim2.new(0, pw - 24, 0, 20), BackgroundTransparency = 1,
+			TextColor3 = T.text, TextSize = 11, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left,
+			TextYAlignment = Enum.TextYAlignment.Top, Text = "",
+		}, G.rbody)
+		G.rfull = ""
+		back.Activated:Connect(function()
+			G.rgen = G.rgen + 1
+			rd.Visible = false
+		end)
+		cpy.Activated:Connect(function()
+			if G.rfull ~= "" then flash(cpy, copyText(G.rtitle.Text .. "\n\n" .. G.rfull) and "Copied!" or "Can't copy") end
+		end)
+		go.Activated:Connect(function() G.gsearch(box.Text) end)
+		lk.Activated:Connect(function()
+			local q = trim(box.Text)
+			if q == "" then
+				G.gstatus("Type something to search first.")
+				return
+			end
+			flash(lk, copyText(G.glink(q)) and "Copied!" or "Can't copy")
+		end)
+		box.FocusLost:Connect(function(enter)
+			if enter then G.gsearch(box.Text) end
+		end)
+		pcall(function()
+			box:GetPropertyChangedSignal("Text"):Connect(function()
+				G.gtyping = G.gtyping + 1
+				local mine = G.gtyping
+				local q = trim(box.Text)
+				if #q < 2 or os.clock() < G.gquiet then
+					if #q < 2 then sug.Visible = false end
+					return
+				end
+				task.spawn(function()
+					task.wait(0.4)
+					if mine ~= G.gtyping or gone then return end
+					local list = G.gsuggest(q)
+					if mine ~= G.gtyping or gone then return end
+					G.gsuggestShow(list)
+				end)
+			end)
+		end)
+	end
+
+	function G.gicon(parent, name, x, y, size, pad)
+		if (CONFIG.GoogleDecal or 0) > 0 then return G.logo(parent, name, x, y, size, pad, CONFIG.GoogleDecal) end
+		local badge = G.box(parent, x, y, size, size, T.black, 0, math.max(4, math.floor(size / 5)))
+		badge.Name = name
+		local l = G.label(badge, "Letter", "G", 0, 0, size, size, math.floor(size * 0.7), T.text, Enum.TextXAlignment.Center)
+		l.Font = Enum.Font.GothamBold
+		return badge
 	end
 
 	function G.buildCredits(cp)
@@ -4725,23 +5258,27 @@ do
 		G.label(tb, "Label", "Buttons", 30, 0, 74, 24, 11, T.text)
 		local ts = G.btn(tabs, "TabSearch", "", 118, 4, 38, 24)
 		G.iconSearch(ts, 10, 3)
-		local tc = G.btn(tabs, "TabCredits", "", 160, 4, 38, 24)
+		local tg2 = G.btn(tabs, "TabGoogle", "", 160, 4, 38, 24)
+		G.gicon(tg2, "GoogleIcon", 9, 2, 20, 1)
+		local tc = G.btn(tabs, "TabCredits", "", 202, 4, 38, 24)
 		G.logo(tc, "CreditsIcon", 9, 2, 20, 1)
-		G.tabs = { buttons = tb, search = ts, credits = tc }
+		G.tabs = { buttons = tb, search = ts, google = tg2, credits = tc }
 		local function page(name, vis)
 			return G.new("Frame", {
 				Name = name, Position = UDim2.new(0, 6, 0, 66), Size = UDim2.new(0, G.pageW, 0, G.pageH),
 				BackgroundTransparency = 1, ZIndex = 3, Visible = vis,
 			}, win)
 		end
-		local bp, sp, cp = page("ButtonsPage", true), page("SearchPage", false), page("CreditsPage", false)
-		G.pages = { buttons = bp, search = sp, credits = cp }
+		local bp, sp, cp, gp = page("ButtonsPage", true), page("SearchPage", false), page("CreditsPage", false), page("GooglePage", false)
+		G.pages = { buttons = bp, search = sp, google = gp, credits = cp }
 		G.buildButtons(bp)
 		G.buildSearch(sp)
+		G.buildGoogle(gp)
 		G.buildCredits(cp)
 		G.clear(G.logos, CONFIG.CreditsDecal)
 		tb.Activated:Connect(function() G.showTab("buttons") end)
 		ts.Activated:Connect(function() G.showTab("search") end)
+		tg2.Activated:Connect(function() G.showTab("google") end)
 		tc.Activated:Connect(function() G.showTab("credits") end)
 		G.drag(bar, win)
 		local tg = G.new("ImageButton", {
