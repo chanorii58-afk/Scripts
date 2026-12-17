@@ -11,12 +11,17 @@
                           (any range) with the Build, Paint and Shape (resize) tools.
     Owner says N / No  -> the griefer is left alone for that owner.
 
+    Memory: a "black box" keeps a live copy of every block's look (colour, material, size, shape...).
+    When a block is deleted that copy is used, never the half-deleted block. Anything that could not
+    be finished is kept and retried the next time grief is detected, then it goes idle again.
+
     Tap the small "AF" bubble to open / close the menu (drag the bubble to move it):
         Auto Fix      master ON / OFF
         Notify grief  ON / OFF  ->  "<griefer> is griefing <owner>'s blocks - N counted"
         Whitelist     opens a player list, tap a name to (un)whitelist that player
         Console       live log of what the script sees and decides.
-                      Buttons: Test (same as /test), Raw (log every removed block), Copy, Clear
+                      Buttons: Test (same as /test), Raw (log every removed block), Owners (re-learn
+                      where the game stores who owns a block), Copy, Clear
 
     Secret chat command:  /test
         Self-test mode. Your own deleted blocks are treated as grief by "another you":
@@ -57,16 +62,19 @@ local CONFIG = {
     EVENT_DELAY = 0.06,        -- delay between fired events
     REPLICATE_WAIT = 1,        -- wait after building so the server blocks show up
     PASS_WAIT = 0.6,
-    MAX_FIX_PASSES = 12,
+    MAX_FIX_PASSES = 40,       -- hard cap on repair passes (it also stops as soon as nothing changes)
     MAX_BUILD_TRIES = 3,
-    MAX_PAINT_TRIES = 4,
-    MAX_SHAPE_TRIES = 12,
+    MAX_PAINT_TRIES = 25,
+    MAX_SHAPE_TRIES = 30,
     MATCH_RADIUS = 2.5,        -- how close a brick must be to count as "the" rebuilt block
     NOTIFY_INTERVAL = 5,       -- min seconds between grief notifications per player
     NEAR_RANGE = 30,           -- only build attempts farther than this count when ranking build methods
     MAX_BUILD_ROUNDS = 12,     -- build + verify rounds per pass (chains of touching blocks need several)
     RISKY_PROBES = 2,          -- how often an unproven "hit next to you" method may be tried
     TELEPORT_TO_OWNER = true,  -- teleport next to the owner before asking Y/N (never used for rebuilding)
+    STABLE_TIME = 0.75,        -- a block's look counts as settled after this many seconds without changes
+    STALL_PASSES = 4,          -- stop repairing after this many passes in a row where nothing changed
+    CLAIM_RADIUS = 4.6,        -- how far from the wanted spot the block my build placed may be
 }
 
 ------------------------------------------------------------------------
@@ -83,6 +91,7 @@ local askQueue = {}
 local fixQueue = {}
 local currentAsk = nil
 local proxyOwners = setmetatable({}, { __mode = "k" }) -- rebuilt part -> original owner name
+local proxyRecs = setmetatable({}, { __mode = "k" })   -- rebuilt part -> the memory record it was rebuilt from
 
 local function track(conn)
     table.insert(connections, conn)
@@ -284,9 +293,41 @@ local materialMap = {
     Asphalt = "asphalt", Concrete = "concrete", Pavement = "pavement", Neon = "neon",
 }
 
-local function getMaterialStr(mat)
-    local name = (typeof(mat) == "EnumItem") and mat.Name or tostring(mat)
-    return materialMap[name] or "plastic"
+local paletteList = {}
+do
+    local seen = {}
+    for _, word in pairs(materialMap) do
+        if not seen[word] then
+            seen[word] = true
+            table.insert(paletteList, word)
+        end
+    end
+    table.sort(paletteList)
+end
+
+local learnedMaterial = {} -- [Enum.Material name] = the paint-tool word that really produced it
+
+local function materialName(mat)
+    return (typeof(mat) == "EnumItem") and mat.Name or tostring(mat)
+end
+
+-- every word the paint tool might use for this material, best guess first
+local function materialCandidates(mat)
+    local name = materialName(mat)
+    local list, seen = {}, {}
+    local function add(word)
+        if word and not seen[word] then
+            seen[word] = true
+            table.insert(list, word)
+        end
+    end
+    add(learnedMaterial[name])
+    add(materialMap[name])
+    add(string.lower(name))
+    for _, word in ipairs(paletteList) do
+        add(word)
+    end
+    return list
 end
 
 local function findTool(...)
@@ -343,6 +384,24 @@ local function findBrickAt(pos)
     return best, bestDist
 end
 
+-- the brick that contains this exact point (not just a neighbour that is close)
+local function findBrickContaining(pos)
+    local bricks = workspace:FindFirstChild("Bricks")
+    if not bricks then return nil end
+    overlap.FilterType = Enum.RaycastFilterType.Include
+    overlap.FilterDescendantsInstances = { bricks }
+    local best, bestDist
+    for _, p in ipairs(workspace:GetPartBoundsInRadius(pos, 0.15, overlap)) do
+        if p:IsA("BasePart") then
+            local d = (p.Position - pos).Magnitude
+            if not bestDist or d < bestDist then
+                best, bestDist = p, d
+            end
+        end
+    end
+    return best
+end
+
 local function colorsDiffer(a, b)
     return math.abs(a.R - b.R) > 0.01 or math.abs(a.G - b.G) > 0.01 or math.abs(a.B - b.B) > 0.01
 end
@@ -377,8 +436,6 @@ local function valueToPlayerName(v)
     return nil
 end
 
-local OWNER_TAG_NAMES = { "Creator", "creator", "Owner", "owner", "Player", "player", "Builder", "builder" }
-
 local function findPlayerByName(name)
     if name == nil then return nil end
     local wanted = string.lower(tostring(name))
@@ -390,39 +447,309 @@ local function findPlayerByName(name)
     return nil
 end
 
--- owner tag stored directly on one object (a value inside it, or an attribute)
-local function ownerFromNode(node)
-    for _, tagName in ipairs(OWNER_TAG_NAMES) do
-        local child = node:FindFirstChild(tagName)
-        if child and (child:IsA("StringValue") or child:IsA("ObjectValue") or child:IsA("IntValue") or child:IsA("NumberValue")) then
-            local name = valueToPlayerName(child.Value)
-            if name then return name end
-        end
+-- turns a name / user id / player object into a Player in this server (or nil)
+local function playerFromValue(v)
+    if v == nil then return nil end
+    if typeof(v) == "Instance" then
+        if v:IsA("Player") then return v end
+        return findPlayerByName(v.Name)
     end
-    for _, attr in ipairs(OWNER_ATTRIBUTES) do
-        local name = valueToPlayerName(node:GetAttribute(attr))
-        if name then return name end
+    if type(v) == "number" then
+        return Players:GetPlayerByUserId(v)
+    end
+    if type(v) == "string" and v ~= "" then
+        return findPlayerByName(v)
     end
     return nil
 end
 
--- who owns this brick? owner tag on the brick or any folder above it -> folder named after a
--- player -> brick named after a player -> (last resort) the top folder under Bricks
-local function getOwnerName(part)
-    local bricks = workspace:FindFirstChild("Bricks")
-    local node = part
-    local topContainer = nil
-    while node and node ~= bricks and node ~= workspace do
-        local tagged = ownerFromNode(node)
-        if tagged then return tagged end
-        if node ~= part and not node:IsA("BasePart") then
-            if findPlayerByName(node.Name) then return node.Name end
-            if node.Parent == bricks then topContainer = node.Name end
+local VALUE_CLASSES = { StringValue = true, ObjectValue = true, IntValue = true, NumberValue = true }
+local OWNER_CHILD_NAMES = {
+    "Owner", "Creator", "Player", "Builder", "User", "UserId", "Plr", "OwnerId", "OwnerName", "PlayerName",
+    "owner", "creator", "player", "builder",
+}
+
+-- everything on or above a brick that could say who built it:
+-- { key = where it was found, value = what it says }. Keys describe the place, not the player:
+--   "L1.Name"  name of the folder directly under Bricks     "L2.Name"  the next folder down ...
+--   "L1@Owner" attribute of that folder                     "L1/ObjectValue:Owner" a value inside it
+--   "self.Name" / "self@X" / "self/StringValue:X"  the same, on the brick itself
+local function ownerCandidates(part)
+    local list = {}
+    local function add(key, value)
+        if value ~= nil and value ~= "" then
+            table.insert(list, { key = key, value = value })
         end
+    end
+    local bricks = workspace:FindFirstChild("Bricks")
+    local chain = {}
+    local node = part.Parent
+    while node and node ~= bricks and node ~= workspace and node ~= game do
+        table.insert(chain, 1, node)
         node = node.Parent
     end
-    if findPlayerByName(part.Name) then return part.Name end
-    return topContainer
+    for level, container in ipairs(chain) do
+        local prefix = "L" .. level
+        add(prefix .. ".Name", container.Name)
+        for attr, value in pairs(container:GetAttributes()) do
+            add(prefix .. "@" .. attr, value)
+        end
+        for _, childName in ipairs(OWNER_CHILD_NAMES) do
+            local child = container:FindFirstChild(childName)
+            if child and VALUE_CLASSES[child.ClassName] then
+                add(prefix .. "/" .. child.ClassName .. ":" .. child.Name, child.Value)
+            end
+        end
+    end
+    for attr, value in pairs(part:GetAttributes()) do
+        add("self@" .. attr, value)
+    end
+    for _, child in ipairs(part:GetChildren()) do
+        if VALUE_CLASSES[child.ClassName] then
+            add("self/" .. child.ClassName .. ":" .. child.Name, child.Value)
+        end
+    end
+    add("self.Name", part.Name)
+    return list
+end
+
+local function describeCandidates(part)
+    local bits = {}
+    for i, cand in ipairs(ownerCandidates(part)) do
+        if i > 8 then
+            table.insert(bits, "...")
+            break
+        end
+        table.insert(bits, cand.key .. "=" .. tostring(cand.value))
+    end
+    if #bits == 0 then
+        return "nothing (" .. part:GetFullName() .. ")"
+    end
+    return table.concat(bits, ", ") .. " (" .. part:GetFullName() .. ")"
+end
+
+local ownerVotes = {}   -- [key] = { hits, seen, tHits, tSeen }  (t = ground truth from watching builders)
+local ownerScheme = nil -- { key, source }: the place that holds the owner in this game
+local builtBy = setmetatable({}, { __mode = "k" }) -- [BasePart] = the player I saw building it
+local buildSeen = {}    -- [Player] = last time a Build tool was seen on them
+
+local function voteForKeys(part, truth)
+    for _, cand in ipairs(ownerCandidates(part)) do
+        local v = ownerVotes[cand.key]
+        if not v then
+            v = { hits = 0, seen = 0, tHits = 0, tSeen = 0 }
+            ownerVotes[cand.key] = v
+        end
+        local plr = playerFromValue(cand.value)
+        if truth then
+            v.tSeen = v.tSeen + 1
+            if plr == truth then v.tHits = v.tHits + 1 end
+        else
+            v.seen = v.seen + 1
+            if plr then v.hits = v.hits + 1 end
+        end
+    end
+end
+
+-- the winner is the place that matched the people I SAW building; if I saw nobody build yet,
+-- it is the place that names a player in this server most often
+local function pickOwnerScheme()
+    local bestKey, bestScore, source
+    for key, v in pairs(ownerVotes) do
+        if v.tHits >= 2 and v.tHits / v.tSeen >= 0.6 then
+            local score = v.tHits / v.tSeen + v.tHits * 0.001
+            if not bestScore or score > bestScore then
+                bestKey, bestScore, source = key, score, "watching players build"
+            end
+        end
+    end
+    if not bestKey then
+        bestScore = nil
+        for key, v in pairs(ownerVotes) do
+            if v.hits >= 2 then
+                local score = v.hits + v.hits / math.max(1, v.seen)
+                if not bestScore or score > bestScore then
+                    bestKey, bestScore, source = key, score, "names found on existing blocks"
+                end
+            end
+        end
+    end
+    local oldKey = ownerScheme and ownerScheme.key
+    if bestKey then
+        ownerScheme = { key = bestKey, source = source }
+    else
+        ownerScheme = nil
+    end
+    return oldKey
+end
+
+local function describeKey(key)
+    local level, rest = string.match(key, "^L(%d+)(.*)$")
+    local where
+    if level then
+        where = "folder level " .. level .. " under Bricks"
+    else
+        rest = string.match(key, "^self(.*)$") or ""
+        where = "the brick itself"
+    end
+    if string.sub(rest, 1, 5) == ".Name" then
+        return "the name of " .. where
+    elseif string.sub(rest, 1, 1) == "@" then
+        return "attribute '" .. string.sub(rest, 2) .. "' of " .. where
+    elseif string.sub(rest, 1, 1) == "/" then
+        return "the value '" .. string.sub(rest, 2) .. "' inside " .. where
+    end
+    return key
+end
+
+local function reportOwnerScheme()
+    if ownerScheme then
+        local v = ownerVotes[ownerScheme.key]
+        log("OWNER RULE: the owner is stored as " .. describeKey(ownerScheme.key) .. " [" .. ownerScheme.key .. "], learned from "
+            .. ownerScheme.source .. " (" .. v.hits .. "/" .. v.seen .. " blocks, " .. v.tHits .. "/" .. v.tSeen .. " watched)", LOGC.good)
+    else
+        log("OWNER RULE: not found yet. I'll learn it by watching players build; /test assumes blocks are yours.", LOGC.bad)
+    end
+    local ranked = {}
+    for key, v in pairs(ownerVotes) do
+        if v.hits > 0 or v.tHits > 0 then
+            table.insert(ranked, { key = key, v = v })
+        end
+    end
+    table.sort(ranked, function(a, b)
+        return (a.v.hits + a.v.tHits * 3) > (b.v.hits + b.v.tHits * 3)
+    end)
+    for i, item in ipairs(ranked) do
+        if i > 4 then break end
+        log("   candidate " .. item.key .. ": " .. item.v.hits .. "/" .. item.v.seen .. " blocks name a player, "
+            .. item.v.tHits .. "/" .. item.v.tSeen .. " watched builds agree", LOGC.dim)
+    end
+end
+
+-- no owner is online? then check whether a place holds real usernames at all
+local function learnFromOfflineNames(sample)
+    local distinct = {}
+    for _, part in ipairs(sample) do
+        for _, cand in ipairs(ownerCandidates(part)) do
+            if type(cand.value) == "string" and cand.key ~= "self.Name" then
+                local d = distinct[cand.key]
+                if not d then
+                    d = { list = {}, set = {} }
+                    distinct[cand.key] = d
+                end
+                if not d.set[cand.value] and #d.list < 10 then
+                    d.set[cand.value] = true
+                    table.insert(d.list, cand.value)
+                end
+            end
+        end
+    end
+    local checked = 0
+    for key, d in pairs(distinct) do
+        if #d.list >= 2 and checked < 40 then
+            local valid = 0
+            for _, name in ipairs(d.list) do
+                checked = checked + 1
+                local ok, id = pcall(function()
+                    return Players:GetUserIdFromNameAsync(name)
+                end)
+                if ok and id then valid = valid + 1 end
+            end
+            if valid >= 2 and valid / #d.list >= 0.6 then
+                local v = ownerVotes[key]
+                if v then v.hits = v.hits + valid + 1 end
+                log("'" .. key .. "' holds real usernames (" .. valid .. "/" .. #d.list .. " checked)", LOGC.info)
+            end
+        end
+    end
+end
+
+local function learnOwners(sample)
+    for _, v in pairs(ownerVotes) do
+        v.hits, v.seen = 0, 0
+    end
+    for _, part in ipairs(sample) do
+        voteForKeys(part, nil)
+    end
+    pickOwnerScheme()
+    if not ownerScheme and #sample > 0 then
+        learnFromOfflineNames(sample)
+        pickOwnerScheme()
+    end
+    log("learned from " .. #sample .. " sample blocks", LOGC.info)
+    reportOwnerScheme()
+end
+
+local function collectOwnerSample()
+    local bricks = workspace:FindFirstChild("Bricks")
+    local all = {}
+    if bricks then
+        for _, d in ipairs(bricks:GetDescendants()) do
+            if d:IsA("BasePart") then
+                table.insert(all, d)
+            end
+        end
+    end
+    local sample = {}
+    local step = math.max(1, math.floor(#all / 600))
+    for i = 1, #all, step do
+        table.insert(sample, all[i])
+    end
+    return sample
+end
+
+-- who owns this brick? returns the player's name and the rule that said so.
+-- 1) the rule learned for this game  2) anything that names a player in the server  3) who I saw building it
+local function resolveOwner(part)
+    local cands = ownerCandidates(part)
+    if ownerScheme then
+        for _, cand in ipairs(cands) do
+            if cand.key == ownerScheme.key then
+                local plr = playerFromValue(cand.value)
+                if plr then
+                    return plr.Name, "learned rule " .. cand.key
+                end
+                return tostring(valueToPlayerName(cand.value) or cand.value), "learned rule " .. cand.key .. " (not in the server)"
+            end
+        end
+    end
+    for _, cand in ipairs(cands) do
+        local plr = playerFromValue(cand.value)
+        if plr then
+            return plr.Name, "found at " .. cand.key
+        end
+    end
+    local seenBuilding = builtBy[part]
+    if seenBuilding then
+        return seenBuilding.Name, "I saw them build it"
+    end
+    return nil, nil
+end
+
+-- a new block appeared: if exactly one player had a Build tool out, they built it. That is
+-- ground truth, so it teaches me where this game keeps the owner.
+local function noteBuilder(part)
+    if not part:IsA("BasePart") then return end
+    spawnFn(function()
+        waitFn(0.5) -- let the server finish tagging the new block
+        if not alive or not part.Parent then return end
+        local now = tick()
+        local only, count = nil, 0
+        for _, plr in ipairs(Players:GetPlayers()) do
+            local seen = buildSeen[plr]
+            if seen and now - seen <= 3 then
+                only = plr
+                count = count + 1
+            end
+        end
+        if count ~= 1 then return end
+        builtBy[part] = only
+        voteForKeys(part, only)
+        local oldKey = pickOwnerScheme()
+        if ownerScheme and ownerScheme.key ~= oldKey then
+            log("OWNER RULE updated while watching " .. only.Name .. " build: " .. describeKey(ownerScheme.key) .. " [" .. ownerScheme.key .. "]", LOGC.good)
+        end
+    end)
 end
 
 -- short description of a brick for the console (path + what is inside it)
@@ -439,22 +766,158 @@ local function describePart(part)
     return part:GetFullName() .. " [" .. inside .. "]"
 end
 
-local function snapshotBrick(part, ownerName)
+------------------------------------------------------------------------
+-- BLACK BOX MEMORY
+------------------------------------------------------------------------
+-- A live copy of how every brick looks, kept up to date for as long as the brick exists.
+-- When a block is deleted the script reads this copy, never the half-deleted block, so a
+-- delete animation (fading, shrinking, flashing) can't corrupt what is remembered.
+local TRACKED_PROPS = {
+    Position = true, Size = true, CFrame = true, Orientation = true, Color = true, BrickColor = true,
+    Material = true, Shape = true, Transparency = true, Reflectance = true, CanCollide = true,
+}
+
+local shadow = {}        -- [BasePart] = { latest, stable, changedAt, conn }
+local recentBricks = {}  -- bricks that just appeared, so I can find the block my build placed
+local claimedParts = setmetatable({}, { __mode = "k" })
+
+local function readProps(part)
     return {
         pos = part.Position,
         size = part.Size,
+        cframe = part.CFrame,
         color = part.Color,
         mat = part.Material,
         shape = part:IsA("Part") and part.Shape or nil,
-        owner = ownerName,
-        built = false,
-        done = false,
-        buildTries = 0,
-        paintTries = 0,
-        shapeTries = 0,
-        tried = {},
-        giveUp = false,
+        class = part.ClassName,
+        transparency = part.Transparency,
+        reflectance = part.Reflectance,
+        canCollide = part.CanCollide,
     }
+end
+
+-- start remembering a brick. isNew = it appeared after the script started
+local function trackBrick(part, isNew)
+    if not part:IsA("BasePart") or shadow[part] then return end
+    local entry = { latest = readProps(part), changedAt = isNew and tick() or 0 }
+    if not isNew then
+        entry.stable = entry.latest
+    end
+    shadow[part] = entry
+    entry.conn = part.Changed:Connect(function(prop)
+        if not TRACKED_PROPS[prop] then return end
+        local now = tick()
+        if now - entry.changedAt >= CONFIG.STABLE_TIME then
+            entry.stable = entry.latest -- the look before this change had been steady, keep it
+        end
+        entry.latest = readProps(part)
+        entry.changedAt = now
+    end)
+    if isNew then
+        table.insert(recentBricks, { part = part, t = tick() })
+        if #recentBricks > 400 then
+            table.remove(recentBricks, 1)
+        end
+    end
+end
+
+local function untrackBrick(part)
+    local entry = shadow[part]
+    if entry then
+        if entry.conn then
+            entry.conn:Disconnect()
+        end
+        shadow[part] = nil
+    end
+    proxyOwners[part] = nil
+    proxyRecs[part] = nil
+    claimedParts[part] = nil
+end
+
+local function propsFromRecord(rec)
+    return {
+        pos = rec.pos, size = rec.size, cframe = rec.cframe, color = rec.color, mat = rec.mat,
+        shape = rec.shape, class = rec.class, transparency = rec.transparency,
+        reflectance = rec.reflectance, canCollide = rec.canCollide,
+    }
+end
+
+-- clears everything about earlier repair attempts (used for fresh records and for retries)
+local function resetRecord(rec)
+    rec.built = false
+    rec.done = false
+    rec.part = nil
+    rec.buildTries, rec.paintTries, rec.shapeTries = 0, 0, 0
+    rec.matIdx, rec.unchanged = 1, 0
+    rec.matCandidates = nil
+    rec.tried = {}
+    rec.giveUp = false
+    rec.paintGaveUp, rec.shapeGaveUp = false, false
+    rec.safeOnly = false
+    rec.lastPaint, rec.stepProbe, rec.lastDev, rec.lastOpAt = nil, nil, nil, nil
+    rec.notes = {}
+end
+
+-- what the deleted block looked like, taken from memory
+local function snapshotBrick(part, ownerName)
+    local props, source
+    local original = proxyRecs[part]
+    local entry = shadow[part]
+    if original then
+        props, source = propsFromRecord(original), "original memory of a block I rebuilt"
+    elseif entry and tick() - entry.changedAt < CONFIG.STABLE_TIME then
+        -- it was still changing when it disappeared (maybe a delete animation): trust the settled look
+        if entry.stable then
+            props, source = entry.stable, "settled memory (it was changing when deleted)"
+        else
+            props, source = entry.latest, "latest memory (brand new block)"
+        end
+    else
+        props, source = readProps(part), "live read"
+    end
+    local rec = {
+        pos = props.pos,
+        size = props.size,
+        cframe = props.cframe,
+        color = props.color,
+        mat = props.mat,
+        shape = props.shape,
+        class = props.class,
+        transparency = props.transparency,
+        reflectance = props.reflectance,
+        canCollide = props.canCollide,
+        source = source,
+        owner = ownerName,
+    }
+    resetRecord(rec)
+    return rec
+end
+
+local function describeRecord(rec)
+    local c = rec.color
+    return rec.mat.Name .. ", color " .. math.floor(c.R * 255 + 0.5) .. "," .. math.floor(c.G * 255 + 0.5) .. "," .. math.floor(c.B * 255 + 0.5)
+        .. ", size " .. string.format("%.1f x %.1f x %.1f", rec.size.X, rec.size.Y, rec.size.Z)
+        .. (rec.shape and (", shape " .. rec.shape.Name) or "")
+        .. " [" .. rec.source .. "]"
+end
+
+-- after firing a build: which newly appeared brick is the one I just placed?
+local function claimBuiltPart(rec, firedAt)
+    local best, bestDist
+    for _, item in ipairs(recentBricks) do
+        local p = item.part
+        if item.t >= firedAt - 0.1 and p.Parent and not claimedParts[p] then
+            local d = (p.Position - rec.pos).Magnitude
+            if d <= CONFIG.CLAIM_RADIUS and (not bestDist or d < bestDist) then
+                best, bestDist = p, d
+            end
+        end
+    end
+    if best then
+        claimedParts[best] = true
+        rec.part = best
+    end
+    return best
 end
 
 ------------------------------------------------------------------------
@@ -465,28 +928,135 @@ local function myRoot()
     return char and char:FindFirstChild("HumanoidRootPart")
 end
 
+local FACES = {
+    { axis = "X", lo = Enum.NormalId.Left, hi = Enum.NormalId.Right },
+    { axis = "Y", lo = Enum.NormalId.Bottom, hi = Enum.NormalId.Top },
+    { axis = "Z", lo = Enum.NormalId.Front, hi = Enum.NormalId.Back },
+}
+
+local resizeStep = nil -- how much one resize click changes a block (learned from the first click)
+
+local function resizeTolerance()
+    if resizeStep then
+        return math.max(0.05, resizeStep * 0.501)
+    end
+    return 0.05
+end
+
+-- the resize clicks that turn this part into the remembered block (size AND position).
+-- amount > 0 = that face has to grow outward, < 0 = shrink. safe = a face known to work.
+local function resizeOps(part, rec)
+    local ops = {}
+    local tol = resizeTolerance()
+    if rec.safeOnly then
+        -- safe mode: only the three faces known to work, keeping just the size right
+        for _, f in ipairs(FACES) do
+            local d = rec.size[f.axis] - part.Size[f.axis]
+            if math.abs(d) > tol then
+                table.insert(ops, { face = f.hi, amount = d, safe = true })
+            end
+        end
+        return ops
+    end
+    local curLo, curHi = part.Position - part.Size / 2, part.Position + part.Size / 2
+    local tgtLo, tgtHi = rec.pos - rec.size / 2, rec.pos + rec.size / 2
+    for _, f in ipairs(FACES) do
+        local dLo = curLo[f.axis] - tgtLo[f.axis]
+        local dHi = tgtHi[f.axis] - curHi[f.axis]
+        if math.abs(dLo) > tol then
+            table.insert(ops, { face = f.lo, amount = dLo, safe = false })
+        end
+        if math.abs(dHi) > tol then
+            table.insert(ops, { face = f.hi, amount = dHi, safe = true })
+        end
+    end
+    return ops
+end
+
+-- the block that is (or should be) at this record. second result true = something I did not build
+local function resolvePart(rec)
+    local part = rec.part
+    if part and not part.Parent then
+        rec.part = nil
+        part = nil
+    end
+    if part then
+        return part, false
+    end
+    local found = findBrickContaining(rec.pos)
+    if found then
+        if rec.built then
+            rec.part = found -- my block that showed up late (or was replaced by the server)
+            return found, false
+        end
+        return found, true
+    end
+    return nil, false
+end
+
+-- looks at what my last paint / resize click did, and learns from it
+local function learnFromAttempts(rec, part)
+    local lp = rec.lastPaint
+    if lp then
+        rec.lastPaint = nil
+        local name = materialName(rec.mat)
+        local changed = colorsDiffer(part.Color, lp.color) or part.Material ~= lp.mat
+        if part.Material == rec.mat then
+            if learnedMaterial[name] ~= lp.word then
+                learnedMaterial[name] = lp.word
+                if lp.word ~= materialMap[name] then
+                    log("learned: the paint tool calls " .. name .. " '" .. lp.word .. "'", LOGC.good)
+                end
+            end
+            rec.unchanged = 0
+        elseif changed then
+            rec.matIdx = rec.matIdx + 1 -- the tool took the paint but not this material word
+            rec.unchanged = 0
+        else
+            rec.unchanged = rec.unchanged + 1 -- the tool ignored the call (too far?)
+            if rec.unchanged >= 2 then
+                rec.matIdx = rec.matIdx + 1
+                rec.unchanged = 0
+            end
+        end
+    end
+    local sp = rec.stepProbe
+    if sp then
+        rec.stepProbe = nil
+        local delta = (part.Size - sp.size).Magnitude
+        if resizeStep == nil and delta > 0.01 then
+            resizeStep = delta
+            log("learned: one resize click changes a block by " .. string.format("%.2f", delta) .. " studs", LOGC.good)
+        end
+    end
+end
+
 -- sorts records into: missing / needs paint / needs resize. Marks finished ones as done.
 local function scanRecords(records)
     local missing, needPaint, needShape = {}, {}, {}
     for _, rec in ipairs(records) do
         if not rec.done then
-            local part, dist = findBrickAt(rec.pos)
-            if not part or dist > CONFIG.MATCH_RADIUS then
+            local part, foreign = resolvePart(rec)
+            if not part then
                 table.insert(missing, rec)
-            elseif not rec.built then
-                rec.done = true -- something is already there (owner rebuilt it), leave it alone
+            elseif foreign then
+                rec.done = true -- something is already standing there (the owner rebuilt it), leave it alone
+                rec.notes.foreign = true
             else
                 proxyOwners[part] = rec.owner
-                local paintOff = colorsDiffer(part.Color, rec.color) or part.Material ~= rec.mat
-                local sizeOff = (part.Size - rec.size).Magnitude > 0.05
-                local shapeOff = rec.shape ~= nil and part:IsA("Part") and part.Shape ~= rec.shape
+                proxyRecs[part] = rec
+                learnFromAttempts(rec, part)
+
+                local paintOff = (colorsDiffer(part.Color, rec.color) or part.Material ~= rec.mat) and not rec.paintGaveUp
+                local ops = resizeOps(part, rec)
+                local sizeOff = #ops > 0 and not rec.shapeGaveUp
                 if paintOff then
                     table.insert(needPaint, { rec = rec, part = part })
                 end
-                if sizeOff or shapeOff then
-                    table.insert(needShape, { rec = rec, part = part })
+                if sizeOff then
+                    table.insert(needShape, { rec = rec, part = part, ops = ops })
                 end
-                if not paintOff and not sizeOff and not shapeOff then
+                if not paintOff and not sizeOff then
                     rec.done = true
                 end
             end
@@ -665,10 +1235,11 @@ local function buildMissing(records, buildTool, buildEvent)
                 local c = item.ctx or {}
                 c.target = rec.pos
                 c.root = root
+                local firedAt = tick()
                 pcall(function()
                     buildEvent:FireServer(method.args(c))
                 end)
-                table.insert(fired, { rec = rec, method = method, dist = dist })
+                table.insert(fired, { rec = rec, method = method, dist = dist, at = firedAt })
                 waitFn(CONFIG.EVENT_DELAY)
             end
         end
@@ -677,8 +1248,7 @@ local function buildMissing(records, buildTool, buildEvent)
             waitFn(CONFIG.REPLICATE_WAIT)
             local usage, order, okCount = {}, {}, 0
             for _, f in ipairs(fired) do
-                local part, d = findBrickAt(f.rec.pos)
-                local ok = part ~= nil and d <= CONFIG.MATCH_RADIUS
+                local ok = claimBuiltPart(f.rec, f.at) ~= nil
                 recordBuildResult(f.method.name, f.dist, ok)
                 local u = usage[f.method.name]
                 if not u then
@@ -714,6 +1284,60 @@ local function logRangeSummary()
     end
 end
 
+-- compares every rebuilt block with its memory and tells you what (if anything) differs
+local function auditRecords(records)
+    local perfect, shown = 0, 0
+    local function report(text)
+        if shown < 6 then
+            shown = shown + 1
+            log(text, LOGC.bad)
+        end
+    end
+    for _, rec in ipairs(records) do
+        local part = rec.part
+        if part and not part.Parent then part = nil end
+        if rec.notes.foreign then
+            perfect = perfect + 1 -- something was already there, nothing for me to check
+        elseif not part then
+            report("AUDIT: block at (" .. fmtPos(rec.pos) .. ") is still missing (build tries " .. rec.buildTries
+                .. (rec.giveUp and ", every build method was rejected" or "") .. ")")
+        else
+            local diffs = {}
+            if colorsDiffer(part.Color, rec.color) then
+                table.insert(diffs, "color")
+            end
+            if part.Material ~= rec.mat then
+                table.insert(diffs, "material is " .. part.Material.Name .. " not " .. rec.mat.Name)
+            end
+            if #resizeOps(part, rec) > 0 then
+                table.insert(diffs, "size/position")
+            end
+            if rec.shape ~= nil and part:IsA("Part") and part.Shape ~= rec.shape then
+                table.insert(diffs, "shape is " .. part.Shape.Name .. " not " .. rec.shape.Name .. " (no tool known for that)")
+            end
+            if rec.class and part.ClassName ~= rec.class then
+                table.insert(diffs, "type is " .. part.ClassName .. " not " .. rec.class .. " (no tool known for that)")
+            end
+            if math.abs(part.Transparency - rec.transparency) > 0.01 then
+                table.insert(diffs, "transparency")
+            end
+            if math.abs(part.Reflectance - rec.reflectance) > 0.01 then
+                table.insert(diffs, "reflectance")
+            end
+            if part.CanCollide ~= rec.canCollide then
+                table.insert(diffs, "collision")
+            end
+            if #diffs == 0 then
+                perfect = perfect + 1
+            else
+                report("AUDIT: block at (" .. fmtPos(rec.pos) .. ") differs from memory: " .. table.concat(diffs, ", "))
+            end
+        end
+    end
+    log("AUDIT: " .. perfect .. "/" .. #records .. " blocks match my memory exactly", (perfect == #records) and LOGC.good or LOGC.bad)
+    return perfect
+end
+
 local function repairRecords(records)
     local buildTool = findTool("Build")
     local paintTool = findTool("Paint")
@@ -729,6 +1353,7 @@ local function repairRecords(records)
     log("repair: " .. #records .. " block(s), no teleporting. tools: build=ok paint=" .. (paintEvent and "ok" or "MISSING")
         .. " resize=" .. (shapeEvent and "ok" or "MISSING"), LOGC.info)
 
+    local lastSig, stalled = nil, 0
     for pass = 1, CONFIG.MAX_FIX_PASSES do
         if not state.enabled or not alive then break end
         local root = myRoot()
@@ -741,6 +1366,28 @@ local function repairRecords(records)
                 if not rec.giveUp then actionable = actionable + 1 end
             end
             if actionable == 0 and #needPaint == 0 and #needShape == 0 then break end
+
+            -- stop when nothing changes any more. It only tries again after grief is detected again.
+            local matSum, resizeSum = 0, 0
+            for _, item in ipairs(needPaint) do
+                matSum = matSum + item.rec.matIdx
+            end
+            for _, item in ipairs(needShape) do
+                for _, op in ipairs(item.ops) do
+                    resizeSum = resizeSum + math.abs(op.amount)
+                end
+            end
+            local sig = actionable .. "|" .. #needPaint .. "|" .. #needShape .. "|" .. matSum .. "|" .. math.floor(resizeSum * 10)
+            if sig == lastSig then
+                stalled = stalled + 1
+            else
+                stalled = 0
+            end
+            lastSig = sig
+            if stalled >= CONFIG.STALL_PASSES then
+                log("stopping: nothing changed for " .. stalled .. " passes. I won't retry until grief is detected again.", LOGC.bad)
+                break
+            end
             log("pass " .. pass .. ": " .. #missing .. " missing, " .. #needPaint .. " need paint, " .. #needShape .. " need resize", LOGC.info)
 
             -- 1) build what is gone
@@ -756,52 +1403,91 @@ local function repairRecords(records)
                 log("after building: " .. #missing .. " still missing", (#missing > 0) and LOGC.bad or LOGC.good)
             end
 
-            -- 2) paint (colour + material). The hit position alternates between "you" and "the block".
+            -- 2) paint: colour + material. If a material word is refused it moves on to the next
+            -- word the tool might use, and remembers the one that works.
             if #needPaint > 0 and paintEvent then
                 spoofEquip(paintTool)
                 for _, item in ipairs(needPaint) do
-                    local rec = item.rec
-                    if rec.paintTries < CONFIG.MAX_PAINT_TRIES then
+                    local rec, part = item.rec, item.part
+                    if rec.paintTries >= CONFIG.MAX_PAINT_TRIES then
+                        rec.paintGaveUp = true
+                    else
                         rec.paintTries = rec.paintTries + 1
-                        local hit = (rec.paintTries % 2 == 1) and root.Position or item.part.Position
+                        rec.matCandidates = rec.matCandidates or materialCandidates(rec.mat)
+                        local words = rec.matCandidates
+                        local word = words[((rec.matIdx - 1) % #words) + 1]
+                        local hit = (rec.paintTries % 2 == 1) and root.Position or part.Position
+                        rec.lastPaint = { color = part.Color, mat = part.Material, word = word }
+                        rec.lastOpAt = tick()
                         pcall(function()
-                            paintEvent:FireServer(item.part, Enum.NormalId.Top, hit, "both 🤝", rec.color, getMaterialStr(rec.mat), "")
+                            paintEvent:FireServer(part, Enum.NormalId.Top, hit, "both 🤝", rec.color, word, "")
                         end)
                         waitFn(CONFIG.EVENT_DELAY)
                     end
                 end
             end
 
-            -- 3) resize / reshape (same alternating hit position)
+            -- 3) resize: every face is clicked until size AND position match the memory
             if #needShape > 0 and shapeEvent then
                 spoofEquip(shapeTool)
                 for _, item in ipairs(needShape) do
                     local rec, part = item.rec, item.part
-                    if rec.shapeTries < CONFIG.MAX_SHAPE_TRIES then
+                    local ops = item.ops
+                    if rec.shapeTries >= CONFIG.MAX_SHAPE_TRIES then
+                        rec.shapeGaveUp = true
+                    else
                         rec.shapeTries = rec.shapeTries + 1
-                        local hit = (rec.shapeTries % 2 == 1) and root.Position or part.Position
-                        pcall(function()
-                            local diff = rec.size - part.Size
-                            local fired = false
-                            if math.abs(diff.X) > 0.05 then
-                                shapeEvent:FireServer(part, Enum.NormalId.Right, hit, diff.X > 0 and "increase" or "decrease")
-                                fired = true
-                                waitFn(CONFIG.EVENT_DELAY)
+                        local dev = 0
+                        for _, op in ipairs(ops) do
+                            dev = dev + math.abs(op.amount)
+                        end
+                        if rec.lastDev and dev > rec.lastDev + 0.05 then
+                            -- my last clicks made it worse: stop trusting the untested faces
+                            if not rec.safeOnly then
+                                rec.safeOnly = true
+                                log("resize went the wrong way on the block at (" .. fmtPos(rec.pos) .. "), using only the safe faces for it", LOGC.bad)
+                                ops = resizeOps(part, rec)
+                                dev = 0
+                                for _, op in ipairs(ops) do
+                                    dev = dev + math.abs(op.amount)
+                                end
+                            else
+                                rec.shapeGaveUp = true
+                                ops = {}
+                                log("resize keeps going the wrong way, leaving the block at (" .. fmtPos(rec.pos) .. ") as it is", LOGC.bad)
                             end
-                            if math.abs(diff.Y) > 0.05 then
-                                shapeEvent:FireServer(part, Enum.NormalId.Top, hit, diff.Y > 0 and "increase" or "decrease")
-                                fired = true
-                                waitFn(CONFIG.EVENT_DELAY)
-                            end
-                            if math.abs(diff.Z) > 0.05 then
-                                shapeEvent:FireServer(part, Enum.NormalId.Front, hit, diff.Z > 0 and "increase" or "decrease")
-                                fired = true
-                                waitFn(CONFIG.EVENT_DELAY)
-                            end
-                            if not fired then
-                                shapeEvent:FireServer(part, Enum.NormalId.Top, hit, "increase")
-                            end
-                        end)
+                        end
+                        rec.lastDev = dev
+                        rec.lastOpAt = tick()
+                        if #ops > 0 then
+                            local hit = (rec.shapeTries % 2 == 1) and root.Position or part.Position
+                            table.sort(ops, function(a, b)
+                                return a.amount > b.amount -- grow first, shrink after
+                            end)
+                            pcall(function()
+                                if resizeStep == nil then
+                                    -- first resize click of the session: one click, then measure what it did
+                                    local probe = ops[1]
+                                    for _, op in ipairs(ops) do
+                                        if op.safe then
+                                            probe = op
+                                            break
+                                        end
+                                    end
+                                    rec.stepProbe = { size = part.Size }
+                                    shapeEvent:FireServer(part, probe.face, hit, probe.amount > 0 and "increase" or "decrease")
+                                    waitFn(CONFIG.EVENT_DELAY)
+                                else
+                                    for _, op in ipairs(ops) do
+                                        local clicks = math.min(40, math.floor(math.abs(op.amount) / resizeStep + 0.499))
+                                        for _ = 1, clicks do
+                                            shapeEvent:FireServer(part, op.face, hit, op.amount > 0 and "increase" or "decrease")
+                                            waitFn(CONFIG.EVENT_DELAY)
+                                        end
+                                    end
+                                end
+                            end)
+                        end
                     end
                 end
             end
@@ -811,20 +1497,9 @@ local function repairRecords(records)
     end
 
     scanRecords(records) -- final check so rec.done is accurate
-    local fixed = 0
-    local shownFail = 0
-    for _, rec in ipairs(records) do
-        if rec.done then
-            fixed = fixed + 1
-        elseif shownFail < 5 then
-            shownFail = shownFail + 1
-            log("NOT restored: block at (" .. fmtPos(rec.pos) .. "), tries: build " .. rec.buildTries
-                .. ", paint " .. rec.paintTries .. ", resize " .. rec.shapeTries
-                .. (rec.giveUp and ", every build method was rejected" or ""), LOGC.bad)
-        end
-    end
+    local perfect = auditRecords(records)
     logRangeSummary()
-    return fixed, #records
+    return perfect, #records
 end
 
 ------------------------------------------------------------------------
@@ -843,6 +1518,7 @@ local function getPair(griefer, ownerName)
             status = "counting", -- counting | queued | asking | approved | declined | dead
             nextAskAt = currentThreshold(),
             test = state.test,
+            leftover = {},       -- remembered blocks that could not be rebuilt yet
             dirty = false,
             lastNotify = 0,
         }
@@ -851,54 +1527,93 @@ local function getPair(griefer, ownerName)
     return pair
 end
 
+-- is this block already in the ledger for this griefer/owner?
+local function alreadyRemembered(pair, pos)
+    for _, list in ipairs({ pair.blocks, pair.leftover, fixQueue }) do
+        for _, r in ipairs(list) do
+            if (r.pos - pos).Magnitude < 0.5 then
+                return true
+            end
+        end
+    end
+    return false
+end
+
 -- which player just used a Delete tool? nearest one wins; if that is the owner it is not a grief.
 -- returns the player (or nil) and a short explanation for the console
 local function findDeleter(pos, owner)
     local now = tick()
-    local best, bestDist, bestAge
+    local cands = {}
     for _, plr in ipairs(Players:GetPlayers()) do
         if plr ~= LocalPlayer then
             local seen = deleteSeen[plr]
             if seen and now - seen <= CONFIG.ATTRIBUTION_WINDOW then
                 local root = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
-                local dist = root and (root.Position - pos).Magnitude or math.huge
-                if not best or dist < bestDist then
-                    best, bestDist, bestAge = plr, dist, now - seen
-                end
+                table.insert(cands, {
+                    plr = plr,
+                    age = now - seen,
+                    dist = root and (root.Position - pos).Magnitude or math.huge,
+                })
             end
         end
     end
-    if not best then
+    if #cands == 0 then
         return nil, "nobody had a Delete tool out in the last " .. CONFIG.ATTRIBUTION_WINDOW .. "s, so I can't tell who deleted it"
     end
-    if best == owner then
-        return nil, owner.Name .. " is the closest Delete user, so it's their own block"
+    -- someone holding the tool right now beats someone who only flashed it; then the nearest wins
+    table.sort(cands, function(a, b)
+        local aHold, bHold = a.age < 0.25, b.age < 0.25
+        if aHold ~= bHold then return aHold end
+        if a.dist ~= b.dist then return a.dist < b.dist end
+        return a.age < b.age
+    end)
+    local bits = {}
+    for i, c in ipairs(cands) do
+        if i > 4 then break end
+        local distText = (c.dist == math.huge) and "?" or tostring(math.floor(c.dist + 0.5))
+        local how = (c.age < 0.25) and "holding Delete" or ("flashed Delete " .. string.format("%.1f", c.age) .. "s ago")
+        table.insert(bits, c.plr.Name .. " " .. how .. ", " .. distText .. " studs")
     end
-    local distText = (bestDist == math.huge) and "?" or tostring(math.floor(bestDist + 0.5))
-    return best, "Delete tool seen " .. string.format("%.1f", bestAge) .. "s ago, " .. distText .. " studs from the block"
+    local summary = table.concat(bits, "; ")
+    local best = cands[1].plr
+    if best == owner then
+        return nil, owner.Name .. " (the owner) is the top Delete user, so I treat it as their own block [" .. summary .. "]"
+    end
+    return best, "Delete users: " .. summary
 end
 
-local function onBrickRemoving(part)
+local function handleRemoval(part)
     if not state.enabled or not alive then return end
 
     if state.raw and (part:IsA("BasePart") or part:IsA("Model")) then
         log("removed: " .. part.ClassName .. " " .. part:GetFullName(), LOGC.dim)
     end
     if not part:IsA("BasePart") then return end
+
+    -- a block I am painting / resizing right now can be replaced by the server: that is not grief
+    local mine = proxyRecs[part]
+    if mine and mine.lastOpAt and tick() - mine.lastOpAt < 1.5 then
+        log("ignored: that block was replaced by my own paint / resize", LOGC.dim)
+        return
+    end
     if not isValidBrick(part) then
         log("ignored: '" .. part.Name .. "' is a sign / has a SurfaceGui", LOGC.dim)
         return
     end
 
-    -- who owns it?
-    local ownerName = proxyOwners[part] or getOwnerName(part)
+    -- who owns it? (the rule is learned from how this game stores owners, see learnOwners)
+    local ownerName, ownerRule = proxyOwners[part], "memory of a block I rebuilt"
+    if not ownerName then
+        ownerName, ownerRule = resolveOwner(part)
+    end
     local assumed = false
     if not ownerName then
         if state.test then
-            ownerName = LocalPlayer.Name -- /test: no owner tag found, assume it is yours
+            ownerName = LocalPlayer.Name -- /test: nothing says who owns it, assume it is yours
+            ownerRule = "assumed in /test mode"
             assumed = true
         else
-            log("ignored: can't tell who owns it -> " .. describePart(part), LOGC.dim)
+            log("ignored: can't tell who owns it. I looked at: " .. describeCandidates(part), LOGC.dim)
             return
         end
     end
@@ -940,14 +1655,25 @@ local function onBrickRemoving(part)
         return
     end
 
-    -- count it and remember it
+    -- count it and remember it (what it looked like comes from the black box, see snapshotBrick)
     local rec = snapshotBrick(part, ownerName)
+    rec.pairKey = pair.key
+    if alreadyRemembered(pair, rec.pos) then
+        log("ignored: the block at (" .. fmtPos(rec.pos) .. ") is already in my memory", LOGC.dim)
+        return
+    end
     pair.count = pair.count + 1
     pair.dirty = true
 
     local note
     if pair.status == "approved" then
         table.insert(fixQueue, rec)
+        -- blocks from an earlier run that could not be finished get another try now
+        for _, old in ipairs(pair.leftover) do
+            resetRecord(old)
+            table.insert(fixQueue, old)
+        end
+        pair.leftover = {}
         note = ownerName .. " said YES earlier, rebuilding right away"
     else
         table.insert(pair.blocks, rec)
@@ -962,7 +1688,17 @@ local function onBrickRemoving(part)
         end
     end
     log("COUNTED " .. pair.count .. ": " .. griefer.Name .. " deleted " .. ownerName .. "'s block at (" .. fmtPos(rec.pos)
-        .. ") - " .. why .. " [" .. note .. "]", LOGC.count)
+        .. ") - " .. why .. "; owner from " .. ownerRule .. " [" .. note .. "]", LOGC.count)
+    log("   remembered: " .. describeRecord(rec), LOGC.dim)
+end
+
+-- every removal passes through here: errors get logged, and the black box lets go of the block
+local function onBrickRemoving(part)
+    local ok, err = pcall(handleRemoval, part)
+    if not ok then
+        log("ERROR in the removal handler: " .. tostring(err), LOGC.bad)
+    end
+    untrackBrick(part)
 end
 
 ------------------------------------------------------------------------
@@ -1031,6 +1767,14 @@ local function resetAsk(pair)
     pair.nextAskAt = pair.count + currentThreshold()
 end
 
+-- "DisplayName (@username)" when they differ, so everybody knows who is meant
+local function nameTag(plr)
+    if plr.DisplayName ~= plr.Name then
+        return plr.DisplayName .. " (@" .. plr.Name .. ")"
+    end
+    return plr.Name
+end
+
 local function askOwner(pair)
     local owner = Players:FindFirstChild(pair.ownerName)
     if not owner or not owner:IsA("Player") then
@@ -1054,9 +1798,13 @@ local function askOwner(pair)
     pair.status = "asking"
     pair.askedAt = tick()
     currentAsk = pair
-    local question = "I have detected " .. pair.griefer.Name .. " has been deleting your blocks. Should I fix it? Y/N"
-    -- always a real message in Roblox chat, sent as you (also in /test mode)
-    local text = (owner ~= LocalPlayer) and ("@" .. owner.Name .. " " .. question) or question
+    -- always a real message in Roblox chat, sent as you (also in /test mode), and it names the owner
+    -- so everybody can see who is being asked
+    local text = nameTag(owner) .. ", I have detected " .. nameTag(pair.griefer) .. " has been deleting your blocks. Should I fix it? Y/N"
+    if #text > 195 then
+        text = owner.Name .. ", I have detected " .. pair.griefer.Name .. " has been deleting your blocks. Should I fix it? Y/N"
+    end
+    local question = text
     local method = sendChat(text)
     if method then
         log("sent in Roblox chat (" .. method .. "): " .. text, LOGC.ask)
@@ -1143,6 +1891,8 @@ local function hookPlayer(plr)
                 if announce then
                     log(plr.Name .. " took out a Delete tool", LOGC.dim)
                 end
+            elseif child:IsA("Tool") and child.Name == "Build" then
+                buildSeen[plr] = tick()
             end
         end
         for _, c in ipairs(char:GetChildren()) do check(c, false) end
@@ -1180,6 +1930,10 @@ track(RunService.Heartbeat:Connect(function()
         local tool = char and char:FindFirstChild("Delete")
         if tool and tool:IsA("Tool") then
             deleteSeen[plr] = now
+        end
+        local builder = char and char:FindFirstChild("Build")
+        if builder and builder:IsA("Tool") then
+            buildSeen[plr] = now
         end
     end
 end))
@@ -1232,7 +1986,7 @@ spawnFn(function()
     end
 end)
 
--- rebuilds approved blocks
+-- rebuilds approved blocks, then goes idle until grief is detected again
 spawnFn(function()
     while alive do
         waitFn(0.5)
@@ -1243,12 +1997,27 @@ spawnFn(function()
             local ok, fixed, total = pcall(repairRecords, batch)
             if ok then
                 local good = fixed == total
-                notify("Auto Fix restored " .. tostring(fixed) .. "/" .. tostring(total) .. " blocks.",
+                notify("Auto Fix rebuilt " .. tostring(fixed) .. "/" .. tostring(total) .. " blocks exactly. Idle now, I only rebuild again if grief is detected again.",
                     good and "#00FF00" or "#FFA500",
                     good and Color3.fromRGB(0, 255, 0) or Color3.fromRGB(255, 165, 0))
             else
                 warn("[Auto Fix] repair failed: " .. tostring(fixed))
                 log("ERROR while rebuilding: " .. tostring(fixed), LOGC.bad)
+            end
+
+            -- nothing is forgotten: blocks that could not be finished wait for the next detection
+            local kept = 0
+            for _, rec in ipairs(batch) do
+                if not rec.done then
+                    local pair = pairsMap[rec.pairKey]
+                    if pair then
+                        table.insert(pair.leftover, rec)
+                        kept = kept + 1
+                    end
+                end
+            end
+            if kept > 0 then
+                log(kept .. " block(s) are still in my memory. I'll retry them the next time grief is detected.", LOGC.info)
             end
             state.repairing = false
         end
@@ -1375,7 +2144,7 @@ wlLayout.Parent = wlList
 local consolePanel = makePanel(290, 210)
 
 local consoleTitle = Instance.new("TextLabel")
-consoleTitle.Size = UDim2.new(0, 100, 0, 20)
+consoleTitle.Size = UDim2.new(0, 60, 0, 20)
 consoleTitle.Position = UDim2.new(0, 8, 0, 4)
 consoleTitle.BackgroundTransparency = 1
 consoleTitle.Text = "Console"
@@ -1387,22 +2156,28 @@ consoleTitle.Parent = consolePanel
 
 local function makeSmallButton(text, xFromRight)
     local b = Instance.new("TextButton")
-    b.Size = UDim2.new(0, 40, 0, 20)
+    b.Size = UDim2.new(0, 38, 0, 20)
     b.Position = UDim2.new(1, xFromRight, 0, 4)
     b.BackgroundColor3 = GREY
     b.Text = text
     b.TextColor3 = Color3.new(1, 1, 1)
     b.Font = Enum.Font.GothamBold
     b.TextSize = 11
+    b.TextScaled = true
+    local limit = Instance.new("UITextSizeConstraint")
+    limit.MaxTextSize = 11
+    limit.MinTextSize = 7
+    limit.Parent = b
     b.Parent = consolePanel
     addCorner(b, 6)
     return b
 end
 
-local clearBtn = makeSmallButton("Clear", -44)
-local copyBtn = makeSmallButton("Copy", -88)
-local rawBtn = makeSmallButton("Raw", -132)
-local testBtn = makeSmallButton("Test", -176)
+local clearBtn = makeSmallButton("Clear", -42)
+local copyBtn = makeSmallButton("Copy", -84)
+local rawBtn = makeSmallButton("Raw", -126)
+local testBtn = makeSmallButton("Test", -168)
+local ownersBtn = makeSmallButton("Owners", -210)
 
 -- live status: what the script is tracking right now
 local statusLabel = Instance.new("TextLabel")
@@ -1678,6 +2453,13 @@ track(rawBtn.Activated:Connect(function()
     refreshButtons()
 end))
 
+track(ownersBtn.Activated:Connect(function()
+    spawnFn(function()
+        log("re-learning who owns what...", LOGC.info)
+        learnOwners(collectOwnerSample())
+    end)
+end))
+
 track(clearBtn.Activated:Connect(function()
     clearLog()
     for _, c in ipairs(logList:GetChildren()) do
@@ -1760,7 +2542,25 @@ spawnFn(function()
         return
     end
     track(bricks.DescendantRemoving:Connect(onBrickRemoving))
-    log("watching workspace.Bricks (" .. #(bricks:GetDescendants()) .. " objects inside)", LOGC.good)
+    track(bricks.DescendantAdded:Connect(function(d)
+        trackBrick(d, true)
+        noteBuilder(d)
+    end))
+    log("watching workspace.Bricks, filling the memory...", LOGC.info)
+    local seen = 0
+    for _, d in ipairs(bricks:GetDescendants()) do
+        trackBrick(d, false)
+        seen = seen + 1
+        if seen % 300 == 0 then
+            waitFn()
+        end
+    end
+    local remembered = 0
+    for _ in pairs(shadow) do
+        remembered = remembered + 1
+    end
+    log("memory ready: " .. remembered .. " blocks are remembered (colour, material, size, shape)", LOGC.good)
+    learnOwners(collectOwnerSample())
     log("tools: Build=" .. toolStatus("Build") .. ", Paint=" .. toolStatus("Paint")
         .. ", Resize=" .. toolStatus("Shape", "Resize") .. ", Delete=" .. toolStatus("Delete"), LOGC.info)
     if workspace.StreamingEnabled then
