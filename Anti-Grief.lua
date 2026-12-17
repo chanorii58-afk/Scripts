@@ -5,7 +5,10 @@
     the script remembers each deleted block (position, size, colour, material, shape)
     and counts them per griefer + owner.
 
-    After GRIEF_THRESHOLD blocks it teleports you to the owner and asks in chat:
+    A player counts as a griefer when they delete GRIEF_THRESHOLD blocks within COUNT_WINDOW seconds.
+    Too slow = not a grief: that count is dropped and they are ignored for COOLDOWN seconds, then
+    counting starts over with their next deletion.
+    On a grief it teleports you to the owner and asks in chat:
         "I have detected <griefer> has been deleting your blocks. Should I fix it? Y/N"
     Owner says Y / Yes -> every remembered block is rebuilt at its exact coordinate
                           (any range) with the Build, Paint and Shape (resize) tools.
@@ -72,6 +75,9 @@ local CONFIG = {
     MAX_BUILD_ROUNDS = 12,     -- build + verify rounds per pass (chains of touching blocks need several)
     RISKY_PROBES = 2,          -- how often an unproven "hit next to you" method may be tried
     TELEPORT_TO_OWNER = true,  -- teleport next to the owner before asking Y/N (never used for rebuilding)
+    COUNT_WINDOW = 8,          -- seconds a player has to delete the limit (6 to 9 works well)
+    COOLDOWN = 6,              -- after a window runs out without a grief, wait this long before counting them again
+    NOTIFY_FROM = 3,           -- "Notify grief" starts warning once this many blocks were deleted inside a window
     STABLE_TIME = 0.75,        -- a block's look counts as settled after this many seconds without changes
     STALL_PASSES = 4,          -- stop repairing after this many passes in a row where nothing changed
     CLAIM_RADIUS = 4.6,        -- how far from the wanted spot the block my build placed may be
@@ -1533,7 +1539,9 @@ local function getPair(griefer, ownerName)
             count = 0,
             blocks = {},
             status = "counting", -- counting | queued | asking | approved | declined | dead
-            nextAskAt = currentThreshold(),
+            windowCount = 0,     -- blocks counted in the current time window
+            windowId = 0,        -- which window the remembered blocks belong to
+            cooldownUntil = 0,   -- ignored until this time (after a window ran out)
             test = state.test,
             leftover = {},       -- remembered blocks that could not be rebuilt yet
             dirty = false,
@@ -1542,6 +1550,42 @@ local function getPair(griefer, ownerName)
         pairsMap[key] = pair
     end
     return pair
+end
+
+-- a window that ran out before reaching the limit was not a grief: forget the blocks counted in
+-- it, drop the count, and ignore that player for COOLDOWN seconds
+local function expireWindow(pair, now)
+    if pair.status ~= "counting" or not pair.windowStart then return end
+    local endsAt = pair.windowStart + CONFIG.COUNT_WINDOW
+    if now <= endsAt then return end
+    local keep = {}
+    for _, rec in ipairs(pair.blocks) do
+        if rec.windowId ~= pair.windowId then
+            table.insert(keep, rec)
+        end
+    end
+    pair.blocks = keep
+    log(pair.griefer.Name .. " -> " .. pair.ownerName .. ": only " .. pair.windowCount .. "/" .. currentThreshold()
+        .. " blocks in " .. CONFIG.COUNT_WINDOW .. "s, so that was not a grief. Counting again after a "
+        .. CONFIG.COOLDOWN .. "s cooldown.", LOGC.dim)
+    pair.windowStart = nil
+    pair.windowCount = 0
+    pair.cooldownUntil = endsAt + CONFIG.COOLDOWN
+    pair.dirty = false
+end
+
+local function pairDetail(pair)
+    local now = tick()
+    if pair.status ~= "counting" then
+        return pair.count .. " counted [" .. pair.status .. "]"
+    end
+    if now < pair.cooldownUntil then
+        return "cooldown " .. math.ceil(pair.cooldownUntil - now) .. "s"
+    end
+    if pair.windowStart then
+        return pair.windowCount .. "/" .. currentThreshold() .. " in " .. math.floor(now - pair.windowStart) .. "/" .. CONFIG.COUNT_WINDOW .. "s"
+    end
+    return "idle"
 end
 
 -- is this block already in the ledger for this griefer/owner?
@@ -1676,6 +1720,17 @@ local function handleRemoval(part)
         return
     end
 
+    -- the time window: first close one that ran out, then skip deletions during the cooldown
+    local now = tick()
+    if pair.status == "counting" then
+        expireWindow(pair, now)
+        if now < pair.cooldownUntil then
+            log("ignored: " .. griefer.Name .. " -> " .. ownerName .. " is in the cooldown, counting again in "
+                .. string.format("%.1f", pair.cooldownUntil - now) .. "s", LOGC.dim)
+            return
+        end
+    end
+
     -- count it and remember it (what it looked like comes from the black box, see snapshotBrick)
     local rec = snapshotBrick(part, ownerName)
     rec.pairKey = pair.key
@@ -1697,13 +1752,31 @@ local function handleRemoval(part)
         pair.leftover = {}
         note = ownerName .. " said YES earlier, rebuilding right away"
     else
+        local limit = currentThreshold()
+        if pair.status == "counting" then
+            if not pair.windowStart then
+                pair.windowId = pair.windowId + 1 -- a new window starts with this deletion
+                pair.windowStart = now
+                pair.windowCount = 0
+            end
+            pair.windowCount = pair.windowCount + 1
+            rec.windowId = pair.windowId
+        end
         table.insert(pair.blocks, rec)
-        if pair.status == "counting" and pair.count >= pair.nextAskAt then
+        if pair.status == "counting" and pair.windowCount >= limit then
+            local took = string.format("%.1f", now - pair.windowStart)
             pair.status = "queued"
+            pair.windowStart = nil
+            pair.windowCount = 0
             table.insert(askQueue, pair)
-            note = "limit reached, going to ask " .. ownerName
+            note = limit .. " blocks in " .. took .. "s = GRIEF, going to ask " .. ownerName
+            if state.notify then
+                notify((pair.test and "[TEST] " or "") .. "⚠ " .. griefer.Name .. " is GRIEFING " .. ownerName .. "'s blocks: "
+                    .. limit .. " deleted in " .. took .. "s.", "#FF3333", Color3.fromRGB(255, 80, 80))
+            end
         elseif pair.status == "counting" then
-            note = pair.count .. "/" .. pair.nextAskAt .. " before I ask " .. ownerName
+            note = pair.windowCount .. "/" .. limit .. " in " .. string.format("%.1f", now - pair.windowStart)
+                .. "s (window " .. CONFIG.COUNT_WINDOW .. "s)"
         else
             note = "waiting for " .. ownerName .. " to answer"
         end
@@ -1785,7 +1858,9 @@ end
 
 local function resetAsk(pair)
     pair.status = "counting"
-    pair.nextAskAt = pair.count + currentThreshold()
+    pair.windowStart = nil
+    pair.windowCount = 0
+    pair.cooldownUntil = 0
 end
 
 -- "DisplayName (@username)" when they differ, so everybody knows who is meant
@@ -1840,7 +1915,7 @@ local function askOwner(pair)
 
     if pair.status == "asking" then
         resetAsk(pair)
-        notify(owner.Name .. " didn't answer. Blocks are still remembered; I'll ask again after " .. currentThreshold() .. " more.", "#FFA500", Color3.fromRGB(255, 165, 0))
+        notify(owner.Name .. " didn't answer. Blocks are still remembered; I'll ask again if they delete " .. currentThreshold() .. " within " .. CONFIG.COUNT_WINDOW .. "s.", "#FFA500", Color3.fromRGB(255, 165, 0))
     end
     if currentAsk == pair then
         currentAsk = nil
@@ -2045,19 +2120,34 @@ spawnFn(function()
     end
 end)
 
--- "Notify grief" alerts
+-- closes time windows that ran out (not a grief), even when the player stops deleting
+spawnFn(function()
+    while alive do
+        waitFn(0.5)
+        if state.enabled then
+            local now = tick()
+            for _, pair in pairs(pairsMap) do
+                expireWindow(pair, now)
+            end
+        end
+    end
+end)
+
+-- "Notify grief" alerts: a player who is deleting fast (limit and window are in CONFIG)
 spawnFn(function()
     while alive do
         waitFn(1)
         if state.enabled and state.notify then
             local now = tick()
             for _, pair in pairs(pairsMap) do
-                if pair.dirty and now - pair.lastNotify >= CONFIG.NOTIFY_INTERVAL
-                    and pair.status ~= "declined" and pair.status ~= "dead"
+                if pair.dirty and pair.status == "counting" and pair.windowStart
+                    and pair.windowCount >= CONFIG.NOTIFY_FROM
+                    and now - pair.lastNotify >= CONFIG.NOTIFY_INTERVAL
                     and not whitelist[pair.griefer.UserId] then
                     pair.dirty = false
                     pair.lastNotify = now
-                    notify((pair.test and "[TEST] " or "") .. "⚠ " .. pair.griefer.Name .. " is griefing " .. pair.ownerName .. "'s blocks — " .. pair.count .. " counted.",
+                    notify((pair.test and "[TEST] " or "") .. "⚠ " .. pair.griefer.Name .. " is deleting " .. pair.ownerName
+                        .. "'s blocks fast: " .. pair.windowCount .. "/" .. currentThreshold() .. " so far.",
                         "#FFA500", Color3.fromRGB(255, 165, 0))
                 end
             end
@@ -2316,7 +2406,7 @@ local function statusText()
         total = total + 1
         if shown < 3 then
             shown = shown + 1
-            table.insert(lines, pair.griefer.Name .. " -> " .. pair.ownerName .. ": " .. pair.count .. "/" .. pair.nextAskAt .. " [" .. pair.status .. "]")
+            table.insert(lines, pair.griefer.Name .. " -> " .. pair.ownerName .. ": " .. pairDetail(pair))
         end
     end
     if total == 0 then
@@ -2579,7 +2669,7 @@ spawnFn(function()
     local remembered = 0
     for _ in pairs(shadow) do
         remembered = remembered + 1
-    end
+            end
     log("memory ready: " .. remembered .. " blocks are remembered (colour, material, size, shape)", LOGC.good)
     learnOwners(collectOwnerSample())
     log("tools: Build=" .. toolStatus("Build") .. ", Paint=" .. toolStatus("Paint")
