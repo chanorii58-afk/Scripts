@@ -474,7 +474,7 @@ local OWNER_CHILD_NAMES = {
 --   "L1.Name"  name of the folder directly under Bricks     "L2.Name"  the next folder down ...
 --   "L1@Owner" attribute of that folder                     "L1/ObjectValue:Owner" a value inside it
 --   "self.Name" / "self@X" / "self/StringValue:X"  the same, on the brick itself
-local function ownerCandidates(part)
+local function ownerCandidates(part, parentHint)
     local list = {}
     local function add(key, value)
         if value ~= nil and value ~= "" then
@@ -483,7 +483,7 @@ local function ownerCandidates(part)
     end
     local bricks = workspace:FindFirstChild("Bricks")
     local chain = {}
-    local node = part.Parent
+    local node = part.Parent or parentHint -- a removed block has no Parent any more, use where it was
     while node and node ~= bricks and node ~= workspace and node ~= game do
         table.insert(chain, 1, node)
         node = node.Parent
@@ -513,9 +513,20 @@ local function ownerCandidates(part)
     return list
 end
 
-local function describeCandidates(part)
+-- where a block is / was, also for blocks that were just removed
+local function partPath(part, parentHint)
+    if part.Parent then
+        return part:GetFullName()
+    end
+    if parentHint then
+        return parentHint:GetFullName() .. "." .. part.Name .. " (already removed)"
+    end
+    return part.Name .. " (already removed, no parent known)"
+end
+
+local function describeCandidates(part, parentHint)
     local bits = {}
-    for i, cand in ipairs(ownerCandidates(part)) do
+    for i, cand in ipairs(ownerCandidates(part, parentHint)) do
         if i > 8 then
             table.insert(bits, "...")
             break
@@ -523,9 +534,9 @@ local function describeCandidates(part)
         table.insert(bits, cand.key .. "=" .. tostring(cand.value))
     end
     if #bits == 0 then
-        return "nothing (" .. part:GetFullName() .. ")"
+        return "nothing (" .. partPath(part, parentHint) .. ")"
     end
-    return table.concat(bits, ", ") .. " (" .. part:GetFullName() .. ")"
+    return table.concat(bits, ", ") .. " (" .. partPath(part, parentHint) .. ")"
 end
 
 local ownerVotes = {}   -- [key] = { hits, seen, tHits, tSeen }  (t = ground truth from watching builders)
@@ -700,8 +711,8 @@ end
 
 -- who owns this brick? returns the player's name and the rule that said so.
 -- 1) the rule learned for this game  2) anything that names a player in the server  3) who I saw building it
-local function resolveOwner(part)
-    local cands = ownerCandidates(part)
+local function resolveOwner(part, parentHint)
+    local cands = ownerCandidates(part, parentHint)
     if ownerScheme then
         for _, cand in ipairs(cands) do
             if cand.key == ownerScheme.key then
@@ -799,12 +810,18 @@ end
 -- start remembering a brick. isNew = it appeared after the script started
 local function trackBrick(part, isNew)
     if not part:IsA("BasePart") or shadow[part] then return end
-    local entry = { latest = readProps(part), changedAt = isNew and tick() or 0 }
+    local entry = { latest = readProps(part), changedAt = isNew and tick() or 0, parent = part.Parent }
     if not isNew then
         entry.stable = entry.latest
     end
     shadow[part] = entry
     entry.conn = part.Changed:Connect(function(prop)
+        if prop == "Parent" then
+            if part.Parent then
+                entry.parent = part.Parent -- never overwritten with nil, so the owner folder survives the removal
+            end
+            return
+        end
         if not TRACKED_PROPS[prop] then return end
         local now = tick()
         if now - entry.changedAt >= CONFIG.STABLE_TIME then
@@ -1585,8 +1602,12 @@ end
 local function handleRemoval(part)
     if not state.enabled or not alive then return end
 
+    -- by the time a removal is reported the block's Parent is already nil, so use the remembered one
+    local memory = shadow[part]
+    local lastParent = memory and memory.parent
+
     if state.raw and (part:IsA("BasePart") or part:IsA("Model")) then
-        log("removed: " .. part.ClassName .. " " .. part:GetFullName(), LOGC.dim)
+        log("removed: " .. part.ClassName .. " " .. partPath(part, lastParent), LOGC.dim)
     end
     if not part:IsA("BasePart") then return end
 
@@ -1604,7 +1625,7 @@ local function handleRemoval(part)
     -- who owns it? (the rule is learned from how this game stores owners, see learnOwners)
     local ownerName, ownerRule = proxyOwners[part], "memory of a block I rebuilt"
     if not ownerName then
-        ownerName, ownerRule = resolveOwner(part)
+        ownerName, ownerRule = resolveOwner(part, lastParent)
     end
     local assumed = false
     if not ownerName then
@@ -1613,14 +1634,14 @@ local function handleRemoval(part)
             ownerRule = "assumed in /test mode"
             assumed = true
         else
-            log("ignored: can't tell who owns it. I looked at: " .. describeCandidates(part), LOGC.dim)
+            log("ignored: can't tell who owns it. I looked at: " .. describeCandidates(part, lastParent), LOGC.dim)
             return
         end
     end
 
     local owner = findPlayerByName(ownerName)
     if not owner then
-        log("ignored: owner '" .. ownerName .. "' isn't a player in this server (left / not a player name) -> " .. part:GetFullName(), LOGC.dim)
+        log("ignored: owner '" .. ownerName .. "' isn't a player in this server (left / not a player name) -> " .. partPath(part, lastParent), LOGC.dim)
         return
     end
     ownerName = owner.Name
