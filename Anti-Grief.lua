@@ -14,6 +14,11 @@
                           (any range) with the Build, Paint and Shape (resize) tools.
     Owner says N / No  -> the griefer is left alone for that owner.
 
+    Ownership: a block belongs to the player whose folder in workspace.Bricks holds it. Nearby
+    blocks never matter. Deleting a block from someone else's folder counts as grief. A live check
+    keeps re-reading the folders. (A block I rebuilt sits in my folder but still counts as the
+    original owner's.)
+
     Memory: a "black box" keeps a live copy of every block's look (colour, material, size, shape...).
     When a block is deleted that copy is used, never the half-deleted block. Anything that could not
     be finished is kept and retried the next time grief is detected, then it goes idle again.
@@ -81,6 +86,7 @@ local CONFIG = {
     STABLE_TIME = 0.75,        -- a block's look counts as settled after this many seconds without changes
     STALL_PASSES = 4,          -- stop repairing after this many passes in a row where nothing changed
     CLAIM_RADIUS = 4.6,        -- how far from the wanted spot the block my build placed may be
+    LIVE_CHECK = 1,            -- seconds between live re-checks of who owns each block
 }
 
 ------------------------------------------------------------------------
@@ -422,9 +428,6 @@ local function isValidBrick(p)
     return true
 end
 
-local OWNER_VALUE_NAMES = { creator = true, owner = true, player = true, builder = true }
-local OWNER_ATTRIBUTES = { "Owner", "Creator", "Player", "OwnerName", "OwnerId", "Builder" }
-
 local function valueToPlayerName(v)
     if typeof(v) == "Instance" then
         return v.Name
@@ -446,11 +449,32 @@ local function findPlayerByName(name)
     if name == nil then return nil end
     local wanted = string.lower(tostring(name))
     for _, plr in ipairs(Players:GetPlayers()) do
+        if string.lower(plr.Name) == wanted then
+            return plr
+        end
+    end
+    for _, plr in ipairs(Players:GetPlayers()) do
         if string.lower(plr.Name) == wanted or string.lower(plr.DisplayName) == wanted or tostring(plr.UserId) == wanted then
             return plr
         end
     end
     return nil
+end
+
+-- name of the folder directly under workspace.Bricks that holds this brick (nil if it has none)
+local function folderOwner(part, parentHint)
+    local bricks = workspace:FindFirstChild("Bricks")
+    local node = part.Parent or parentHint
+    while node and node.Parent ~= bricks do
+        node = node.Parent
+    end
+    return bricks and node and node.Name or nil
+end
+
+-- true when the brick sits in the folder of a player other than me
+local function otherPlayersBlock(part)
+    local holder = folderOwner(part)
+    return holder ~= nil and holder ~= LocalPlayer.Name and Players:FindFirstChild(holder) ~= nil
 end
 
 -- turns a name / user id / player object into a Player in this server (or nil)
@@ -716,8 +740,18 @@ local function collectOwnerSample()
 end
 
 -- who owns this brick? returns the player's name and the rule that said so.
--- 1) the rule learned for this game  2) anything that names a player in the server  3) who I saw building it
-local function resolveOwner(part, parentHint)
+-- 1) the player folder in workspace.Bricks. Only if the game has no such folders:
+-- 2) the rule learned for this game  3) anything that names a player  4) who I saw building it
+local function resolveOwner(part, parentHint, folder)
+    local bricks = workspace:FindFirstChild("Bricks")
+    folder = folder or folderOwner(part, parentHint)
+    if folder and bricks then
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if bricks:FindFirstChild(plr.Name) then
+                return folder, "workspace.Bricks." .. folder
+            end
+        end
+    end
     local cands = ownerCandidates(part, parentHint)
     if ownerScheme then
         for _, cand in ipairs(cands) do
@@ -769,20 +803,6 @@ local function noteBuilder(part)
     end)
 end
 
--- short description of a brick for the console (path + what is inside it)
-local function describePart(part)
-    local kids = {}
-    for i, child in ipairs(part:GetChildren()) do
-        if i > 6 then
-            table.insert(kids, "...")
-            break
-        end
-        table.insert(kids, child.ClassName .. ":" .. child.Name)
-    end
-    local inside = (#kids > 0) and table.concat(kids, ", ") or "no children"
-    return part:GetFullName() .. " [" .. inside .. "]"
-end
-
 ------------------------------------------------------------------------
 -- BLACK BOX MEMORY
 ------------------------------------------------------------------------
@@ -817,6 +837,7 @@ end
 local function trackBrick(part, isNew)
     if not part:IsA("BasePart") or shadow[part] then return end
     local entry = { latest = readProps(part), changedAt = isNew and tick() or 0, parent = part.Parent }
+    entry.owner = folderOwner(part)
     if not isNew then
         entry.stable = entry.latest
     end
@@ -825,6 +846,7 @@ local function trackBrick(part, isNew)
         if prop == "Parent" then
             if part.Parent then
                 entry.parent = part.Parent -- never overwritten with nil, so the owner folder survives the removal
+                entry.owner = folderOwner(part) or entry.owner
             end
             return
         end
@@ -929,7 +951,7 @@ local function claimBuiltPart(rec, firedAt)
     local best, bestDist
     for _, item in ipairs(recentBricks) do
         local p = item.part
-        if item.t >= firedAt - 0.1 and p.Parent and not claimedParts[p] then
+        if item.t >= firedAt - 0.1 and p.Parent and not claimedParts[p] and not otherPlayersBlock(p) then
             local d = (p.Position - rec.pos).Magnitude
             if d <= CONFIG.CLAIM_RADIUS and (not bestDist or d < bestDist) then
                 best, bestDist = p, d
@@ -1008,7 +1030,7 @@ local function resolvePart(rec)
     end
     local found = findBrickContaining(rec.pos)
     if found then
-        if rec.built then
+        if rec.built and not otherPlayersBlock(found) then
             rec.part = found -- my block that showed up late (or was replaced by the server)
             return found, false
         end
@@ -1667,9 +1689,12 @@ local function handleRemoval(part)
     end
 
     -- who owns it? (the rule is learned from how this game stores owners, see learnOwners)
-    local ownerName, ownerRule = proxyOwners[part], "memory of a block I rebuilt"
-    if not ownerName then
-        ownerName, ownerRule = resolveOwner(part, lastParent)
+    local folder = (memory and memory.owner) or folderOwner(part, lastParent)
+    local ownerName, ownerRule
+    if proxyOwners[part] and (folder == nil or folder == LocalPlayer.Name) then
+        ownerName, ownerRule = proxyOwners[part], "memory of a block I rebuilt"
+    else
+        ownerName, ownerRule = resolveOwner(part, lastParent, folder)
     end
     local assumed = false
     if not ownerName then
@@ -2637,7 +2662,7 @@ end
 
 spawnFn(function()
     local chatKind = "?"
-    pcall(function() chatKind = tostring(TextChatService.ChatVersion) end)
+    pcall(pcall(function() chatKind = tostring(TextChatService.ChatVersion) end)
     log("starting. you are " .. LocalPlayer.Name .. " (" .. LocalPlayer.DisplayName .. "), chat: " .. chatKind
         .. ", StreamingEnabled: " .. tostring(workspace.StreamingEnabled), LOGC.info)
 
@@ -2649,27 +2674,35 @@ spawnFn(function()
             table.insert(names, c.Name)
         end
         log("workspace children: " .. table.concat(names, ", "), LOGC.bad)
-        notify("Auto Fix: workspace.Bricks not found! Open the console.", "#FF0000", Color3.fromRGB(255, 0, 0))
-        return
+        notify("Auto Fix: workspace.Bricks not found yet, still waiting. Open the console.", "#FF0000", Color3.fromRGB(255, 0, 0))
+        while alive and not bricks do
+            waitFn(1)
+            bricks = workspace:FindFirstChild("Bricks")
+        end
+        if not alive then return end
     end
-    track(bricks.DescendantRemoving:Connect(onBrickRemoving))
-    track(bricks.DescendantAdded:Connect(function(d)
-        trackBrick(d, true)
-        noteBuilder(d)
-    end))
-    log("watching workspace.Bricks, filling the memory...", LOGC.info)
-    local seen = 0
-    for _, d in ipairs(bricks:GetDescendants()) do
-        trackBrick(d, false)
-        seen = seen + 1
-        if seen % 300 == 0 then
-            waitFn()
+
+    local function watch(root)
+        track(root.DescendantRemoving:Connect(onBrickRemoving))
+        track(root.DescendantAdded:Connect(function(d)
+            trackBrick(d, true)
+            noteBuilder(d)
+        end))
+        log("watching workspace.Bricks, filling the memory...", LOGC.info)
+        local seen = 0
+        for _, d in ipairs(root:GetDescendants()) do
+            trackBrick(d, false)
+            seen = seen + 1
+            if seen % 300 == 0 then
+                waitFn()
+            end
         end
     end
+    watch(bricks)
     local remembered = 0
     for _ in pairs(shadow) do
         remembered = remembered + 1
-            end
+    end
     log("memory ready: " .. remembered .. " blocks are remembered (colour, material, size, shape)", LOGC.good)
     learnOwners(collectOwnerSample())
     log("tools: Build=" .. toolStatus("Build") .. ", Paint=" .. toolStatus("Paint")
@@ -2678,4 +2711,21 @@ spawnFn(function()
         notify("Auto Fix: StreamingEnabled is on, far-away blocks may be counted wrongly.", "#FFA500", Color3.fromRGB(255, 165, 0))
     end
     notify("Auto Fix loaded. Watching for grief.", "#00FF00", Color3.fromRGB(0, 255, 0))
+
+    -- LIVE CHECK: re-reads which folder holds every block, and follows a replaced Bricks folder
+    while alive do
+        waitFn(CONFIG.LIVE_CHECK)
+        local current = workspace:FindFirstChild("Bricks")
+        if current and current ~= bricks then
+            bricks = current
+            watch(current)
+            learnOwners(collectOwnerSample())
+        elseif current then
+            for part, entry in pairs(shadow) do
+                if part.Parent then
+                    entry.owner = folderOwner(part) or entry.owner
+                end
+            end
+        end
+    end
 end)
