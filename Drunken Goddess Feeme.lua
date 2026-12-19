@@ -5,7 +5,8 @@
     YOU (host) - type in chat:
         /host      get the "cup" tool. Tap a brick to make it a cup (tap again to remove). 2-3 cups.
         /stop      abort the current game
-        /auto      toggle auto mode: the script picks Feeme's cups for you (/auto on, /auto off)
+        /auto      toggle auto mode: the script picks Femme's cups for you (/auto on, /auto off)
+        /go        Nightmare / Till death: carry on with the cups you already placed (3 or more) instead of waiting for all of them
         /meters    show both meters in chat
         /hand      show the player's cards in chat
         /cardinfo (card)
@@ -15,6 +16,7 @@
     PLAYER - type in chat:
         /play      join (once cups are set)
         /start     begin (after the welcome message)
+        (then)     the script asks "Choose difficulty": say casual, hard, difficult, nightmare or till death
         /rules     rules page 1,  /page (number) for more,  /rules all for every page
         lock in    accepts the shuffle
         change     rerolls the shuffle (the cups reshuffle with the light pattern, then they're asked again)
@@ -30,15 +32,15 @@
 
     LEADERBOARD: wins and scores are saved to a file in your executor's workspace folder
     (CONFIG.LeaderboardFile) every time a game finishes, so they survive rejoining, server hopping and
-    running the script again.  Win = the player beat Feeme.  Score = Feeme's meter % at the end of each
-    finished game, added up (the points a player earned from Feeme).
+    running the script again.  Win = the player beat Femme.  Score = Femme's meter % at the end of each
+    finished game, added up (the points a player earned from Femme).
 
     If the new Roblox chat swallows a slash command, type it without the slash.
 
     CHAT FILTER NOTE: Roblox hashtags some words and I can't see which one it dislikes. The welcome message
     is split into two short lines (MSG.Welcome) so you can see which half gets tagged, and it no longer says
     "Drunken". Edit the wording in MSG below if something still gets tagged.
-    A message written as a LIST in MSG (like MSG.Feeme50) is a set of fallbacks: the script sends the first
+    A message written as a LIST in MSG (like MSG.Femme50) is a set of fallbacks: the script sends the first
     line, and if Roblox tags it (you'll see ####) it automatically sends the next line instead.
 
     Paint remote (from your Cobalt capture):
@@ -72,14 +74,14 @@ local CONFIG = {
     OrangeFlashTime = 3,     -- orange flash on a picked card cup
     ShufflePasses = 3,       -- how many times the blue light runs across the cups while shuffling
     BlinkTime = 0.2,         -- how long each cup stays blue
-    Milestone1 = 30,         -- Feeme: "that's what I like it!" + hard mode
-    Milestone2 = 50,         -- Feeme: unlocks see-safe-cup / swap
+    Milestone1 = 30,         -- Femme: "that's what I like it!" + hard mode
+    Milestone2 = 50,         -- Femme: unlocks see-safe-cup / swap
     HardModeChance = 0.35,   -- per round in hard mode: 2 toxic + 1 safe
     GreenChance = 0.20,      -- per round: one safe cup becomes anti-toxic (green)
     CardChance = 0.30,       -- per round: one safe cup becomes a card cup (orange)
-    SeeSafeChance = 0.25,    -- per round once Feeme >= Milestone2
-    SwapChance = 0.15,       -- per round once Feeme >= Milestone2 (Feeme's own cup swap)
-    SwapWindow = 6,          -- seconds Feeme has to swap before the swap tool disappears
+    SeeSafeChance = 0.25,    -- per round once Femme >= Milestone2
+    SwapChance = 0.15,       -- per round once Femme >= Milestone2 (Femme's own cup swap)
+    SwapWindow = 6,          -- seconds Femme has to swap before the swap tool disappears
     SwapTimeout = 25,        -- Swap! card: seconds the player has to touch a cup to toxify it
     SwapRedTime = 3,         -- Swap! card: how long the new toxic cup stays red
     SwapSkipsPick = true,    -- Swap! card replaces the player's own pick for that round
@@ -87,13 +89,51 @@ local CONFIG = {
     HideCupRoles = true,     -- true: every cup stays pink neon until picked. false: toxic cups show their real paint
     PaintGap = 0.12,         -- seconds between paint remote calls
     EquipPaintTool = false,  -- set true if the server only accepts paint while the tool is equipped
-    AutoDelayMin = 1.2,      -- /auto: Feeme waits a random time between these two numbers (seconds) before picking
+    AutoDelayMin = 1.2,      -- /auto: Femme waits a random time between these two numbers (seconds) before picking
     AutoDelayMax = 2.6,
     AutoUsesBlessing = true, -- /auto: when the goddess blessing shows the safe cups, the auto picker uses it
     LeaderboardWindow = 60,  -- seconds someone has to say "top 8" / "mine" after /leaderboard
     LeaderboardRankBy = "wins", -- "wins" (ties broken by score) or "score" (ties broken by wins)
     LeaderboardFile = "DrunkenGoddessReflux_Leaderboard.json", -- saved in your executor's workspace folder
+    NightmareCupMin = 3,     -- Nightmare / Till death: the script picks the number of cups at random between these
+    NightmareCupMax = 6,     --   two numbers (3 to 6). You add the extra cups with the "extra cup" tool.
+    TripleSafeChance = 0.10, -- Nightmare / Till death once Femme >= Milestone2: chance of 3 safe cups instead of 2
+    BlackCupChance = 1.0,    -- Till death: chance per round that a black trick cup is among the cups
+    BlackCupBonus = 5,       -- Till death: extra toxification toxic cups give the round after the black cup is picked
 }
+
+-- Difficulties (the player picks one after /start). Edit the numbers here.
+--   PlayerGain / HostGain : toxification a toxic cup gives the player / Femme
+--   CardChance            : chance per round that a safe cup turns into an orange (card) cup
+--   Brutal                : Nightmare rules: 3-6 cups and only 1 safe cup. Once Femme reaches Milestone1 the safe
+--                           cup is doubled. At Milestone2: 2 safe cups (10% chance of 3) plus one anti-toxic cup
+--                           every shuffle.
+--   BlackCup              : a black trick cup hides among the cups (shows its color only when picked)
+local DIFFS = {
+    casual    = { Name = "Casual",     PlayerGain = CONFIG.ToxicGain, HostGain = CONFIG.ToxicGain },
+    hard      = { Name = "Hard",       PlayerGain = 11,               HostGain = CONFIG.ToxicGain },
+    difficult = { Name = "Difficult",  PlayerGain = 15,               HostGain = CONFIG.ToxicGain,
+                  CardChance = CONFIG.CardChance + 0.30 },
+    nightmare = { Name = "Nightmare",  PlayerGain = CONFIG.ToxicGain, HostGain = CONFIG.ToxicGain, Brutal = true },
+    tilldeath = { Name = "Till death", PlayerGain = 20,               HostGain = 15,
+                  Brutal = true, BlackCup = true },
+}
+
+-- one chat line describing a difficulty (numbers come from DIFFS)
+local function diffDesc(key)
+    local d = DIFFS[key]
+    if key == "casual" then
+        return "Casual: the normal game."
+    elseif key == "hard" then
+        return string.format("Hard: toxic cups give you +%d%%.", d.PlayerGain)
+    elseif key == "difficult" then
+        return string.format("Difficult: toxic cups give you +%d%% and orange (card) cups show up more often.", d.PlayerGain)
+    elseif key == "nightmare" then
+        return string.format("Nightmare: %d-%d cups and only 1 safe cup.", CONFIG.NightmareCupMin, CONFIG.NightmareCupMax)
+    end
+    return string.format("Till death: like Nightmare, but toxic cups give you +%d%% (Femme +%d%%) and a black trick cup hides among the cups.",
+        d.PlayerGain, d.HostGain)
+end
 
 local PAINT = {
     Mode = "both " .. string.char(240, 159, 164, 157), -- the "both <handshake>" string from the capture
@@ -109,6 +149,7 @@ local COLORS = {
     Blue = Color3.fromRGB(60, 140, 255),
     Orange = Color3.fromRGB(255, 140, 0),
     Red = Color3.fromRGB(255, 30, 30),
+    Black = Color3.fromRGB(15, 15, 15),
 }
 
 -- Emotes. Excited / fallback use Roblox's built-in emotes.
@@ -122,10 +163,20 @@ local MSG = {
     -- split in two so you can see which half the chat filter tags (see the note at the top)
     Welcome = {
         "Welcome to the Goddess Reflux Game!",
-        "I'm Feeme and I will tell you how to play.",
+        "I'm Femme and I will tell you how to play.",
     },
     HowTo = "Use command /rules to check rules and /start to start",
     LockPrompt = "Lock in or Change?",
+    -- This is the first thing said after /start. A LIST = fallbacks (see Femme50).
+    ChooseDifficulty = {
+        "Choose difficulty: Casual, Hard, Difficult, Nightmare, till death",
+        "Choose difficulty: Casual, Hard, Difficult, Nightmare, or the last one (say \"till\")",
+    },
+    BrutalCups = "This game has %d cups and only 1 safe cup!",
+    ExtraCupsWait = "Femme is setting up the extra cups...",
+    SafeDoubled = "Femme hit 30%! The safe cup is now doubled.",
+    SafeBoost = "Femme hit 50%! Double safe cups (small chance of 3) and one anti-toxic cup every shuffle.",
+    BlackPicked = "Trick cup! Toxic cups hit +%d%% harder next round.",
     Choose = "choose",
     Reshuffle = "reshuffling",
     Finished = "finished",
@@ -133,44 +184,44 @@ local MSG = {
     Refreshed = "Anti-toxic! (%d%%)",
     PlayerSafe = "Safe!",
     Blehh = { "blehh", "blehh!" },
-    FeemeMeter = "Feeme (%d%%)",
+    FemmeMeter = "Femme (%d%%)",
     EarnedCard = "earned +1 card",
     ChooseAnother = "choose another!",
     TouchToxify = "touch any cup to toxify",
-    Feeme30 = "that's what I like it!",
-    Hard = "you have hit 10+ points above Feeme! Difficulty increased",
+    Femme30 = "that's what I like it!",
+    Hard = "you have hit 10+ points above Femme! Difficulty increased",
     -- A LIST = fallbacks. The first line is sent; if Roblox's filter tags it (####), the next line is sent.
     -- (The old line was getting tagged. Words like "feels so good" and "intoxication" are likely suspects.)
-    Feeme50 = {
-        "Whoo! That hit the spot! You pushed Feeme's meter past 50%!",
-        "Feeme's meter just passed 50%! The game is getting wilder...",
+    Femme50 = {
+        "Whoo! That hit the spot! You pushed Femme's meter past 50%!",
+        "Femme's meter just passed 50%! The game is getting wilder...",
     },
     HostLose = "you win",
     Lose30 = "well that was disappointing",
     Lose50 = "aww come on! I was just getting started!",
     Lose90 = "you did well...",
     Draw = "we're both wasted! It's a draw.",
-    Meters = "Meters - Feeme: %d%% | %s: %d%%",
+    Meters = "Meters - Femme: %d%% | %s: %d%%",
     NoCards = "You have no cards.",
     Hand = "Cards (%d): %s",
     CheckUsed = "Check! The toxic cup is revealed.",
     DoubleUsed = "Double-fist! You can choose 2 cups.",
     CoolUsed = "Cool off! -%d%% (%d%%)",
-    SwapUsed = "Swap! Feeme is blindfolded...",
+    SwapUsed = "Swap! Femme is blindfolded...",
     RulesMore = "Use /page %d for more rules, or /start to start.",
     RulesEnd = "That's all the rules! Say /start to start.",
     -- /leaderboard
     LbAsk = "leaderboard? Okay! Wanna see yours or the top 8?",
     LbHow = "Say \"top 8\" to see the top 8. And \"mine\" to see yours in the leaderboard!",
     LbEmpty = "The leaderboard is empty. Finish a game to get on it!",
-    LbTopHeader = "Top %d - wins and score (score = points earned from Feeme):",
+    LbTopHeader = "Top %d - wins and score (score = points earned from Femme):",
     LbMine = "%s is #%d on the leaderboard (out of %d): %d %s, %d score, %d %s.",
     LbNotYet = "%s isn't on the leaderboard yet. Finish a game to get on it!",
     -- one table per page: Title + Lines. Each line is one chat message (max 200 characters).
     -- The first line of a page gets "TITLE (page/total): " added in front automatically.
     RulePages = {
         { Title = "RULES", Lines = {
-            "Pick a cup by saying 1/2/3 (or left/front/right), or just touch it. Feeme picks after you.",
+            "Pick a cup by saying its number (1, 2, 3...) or left/front/right, or just touch it. Femme picks after you.",
             "One cup is toxic each round: pick it and you gain +10% intoxication. Reach 100% and you lose!",
         } },
         { Title = "RULES", Lines = {
@@ -178,8 +229,13 @@ local MSG = {
             "Cups all look the same until someone picks one, and they reshuffle after every round.",
         } },
         { Title = "RULES", Lines = {
-            "Feeme drinks too. If Feeme's meter hits 100% YOU WIN. The more Feeme drinks, the harder and sneakier the game gets.",
-            "Every finished game earns you score from how high you push Feeme's meter. See /leaderboard for the best players!",
+            "Femme drinks too. If Femme's meter hits 100% YOU WIN. The more Femme drinks, the harder and sneakier the game gets.",
+            "Every finished game earns you score from how high you push Femme's meter. See /leaderboard for the best players!",
+        } },
+        { Title = "DIFFICULTY", Lines = {
+            "After /start I ask the difficulty. Say Casual, Hard, Difficult, Nightmare or till death.",
+            diffDesc("casual") .. " " .. diffDesc("hard") .. " " .. diffDesc("difficult"),
+            diffDesc("nightmare") .. " " .. diffDesc("tilldeath"),
         } },
         { Title = "GUIDE", Lines = {
             "Cards are Check, Double-fist, Cool off! and Swap!. You get them from orange cups.",
@@ -219,7 +275,7 @@ local CARDS = {
     swap = {
         Name = "Swap!", Weight = 1,
         Info = {
-            "you decide where the toxic cup goes. Feeme is blindfolded while you touch a cup to toxify it (it flashes red), then Feeme picks.",
+            "you decide where the toxic cup goes. Femme is blindfolded while you touch a cup to toxify it (it flashes red), then Femme picks.",
             "It replaces your own pick for that round. Play it on your turn before you pick.",
         },
     },
@@ -240,7 +296,7 @@ local CARD_MATCH = {
 }
 
 ------------------------------------------------------------------------ STATE
--- States: Idle, Setup, Ready, Lobby, Confirm, Shuffling, Playing
+-- States: Idle, Setup, Ready, Lobby, Difficulty, Preparing, ExtraCups, Confirm, Shuffling, Playing
 local State = "Idle"
 local Game = nil
 local cups = {}
@@ -248,7 +304,7 @@ local tools = { cup = nil, swap = nil }
 local wantCup = false
 local HL = { setup = {}, safe = {}, pick = {}, swap = {} }
 local conns = {}
-local Auto = { On = false }  -- /auto: the script picks Feeme's cups
+local Auto = { On = false }  -- /auto: the script picks Femme's cups
 local lbPending = {}         -- userId -> time they said /leaderboard (waiting for "top 8" / "mine")
 
 ------------------------------------------------------------------------ UTILS
@@ -686,7 +742,7 @@ local function buildGui(g)
     corner.CornerRadius = UDim.new(0, 10)
     corner.Parent = panel
 
-    g.SetHost = makeBar(panel, 6, "Feeme")
+    g.SetHost = makeBar(panel, 6, "Femme")
     g.SetPlayer = makeBar(panel, 44, g.Player.DisplayName)
     g.Gui = gui
 end
@@ -697,16 +753,18 @@ local HELP = {
     { "HOST (you)" },
     { "/host", "Get the cup tool. Tap a brick to make it a cup (max 3). Tap it again to remove it." },
     { "/stop", "Abort the current game." },
-    { "/auto", "Toggle auto mode: the script picks Feeme's cups for you (and uses the goddess blessing). /auto on, /auto off." },
+    { "/auto", "Toggle auto mode: the script picks Femme's cups for you (and uses the goddess blessing). /auto on, /auto off." },
     { "/meters", "Both meters in chat." },
     { "/hand", "The player's cards in chat." },
+    { "/go", "Nightmare / Till death: carry on with the cups you already placed (3 or more) instead of waiting for all of them." },
     { "/cardinfo (card)", "What a card does, in chat." },
     { "1 / 2 / 3  or  left / front / right", "Pick a cup on your turn. Touching a cup works too." },
     { "PLAYER" },
     { "/play", "Join the game once your cups are set." },
     { "/rules", "Rules page 1. /rules all sends every page." },
     { "/page (number)", "Another rules page (the rules now include the full command guide)." },
-    { "/start", "Begin, after the welcome message." },
+    { "/start", "Begin, after the welcome message. The script then asks the difficulty." },
+    { "casual / hard / difficult / nightmare / till death", diffDesc("casual") .. " " .. diffDesc("hard") .. " " .. diffDesc("difficult") .. " " .. diffDesc("nightmare") .. " " .. diffDesc("tilldeath") },
     { "lock in", "Accepts the shuffle and starts the game." },
     { "change", "Rerolls the shuffle: the cups reshuffle with the light pattern, then they get asked again." },
     { "1 / 2 / 3  or  left / front / right", "Pick a cup on their turn. Touching a cup works too." },
@@ -823,8 +881,8 @@ end
 ------------------------------------------------------------------------ LEADERBOARD
 -- Saved to a file in your executor's workspace folder (CONFIG.LeaderboardFile) every time a game finishes,
 -- so it survives rejoining, server hopping and running the script again.
---   Win   = the player beat Feeme (Feeme's meter hit 100% first).
---   Score = Feeme's meter % at the end of each finished game, added up (points earned from Feeme).
+--   Win   = the player beat Femme (Femme's meter hit 100% first).
+--   Score = Femme's meter % at the end of each finished game, added up (points earned from Femme).
 -- Games you /stop or that end because the player left are not counted.
 local LB = { data = {}, canSave = false }
 
@@ -881,8 +939,8 @@ local function lbSave()
     return okWrite
 end
 
--- called when a game finishes: feemePct = Feeme's meter at the end, won = the player beat Feeme
-local function recordResult(player, feemePct, won)
+-- called when a game finishes: femmePct = Femme's meter at the end, won = the player beat Femme
+local function recordResult(player, femmePct, won)
     if not player then return end
     local id = tostring(player.UserId)
     local e = LB.data[id]
@@ -892,7 +950,7 @@ local function recordResult(player, feemePct, won)
     end
     e.name = player.DisplayName
     e.games = e.games + 1
-    e.score = e.score + math.floor(feemePct + 0.5)
+    e.score = e.score + math.floor(femmePct + 0.5)
     if won then e.wins = e.wins + 1 end
     local saved = lbSave()
     notify(string.format("Leaderboard: %s now has %d %s and %d score.%s",
@@ -990,6 +1048,14 @@ local function endGame(g)
     clearHL("safe")
     clearHL("swap")
     removeTool("swap")
+    removeTool("extra")
+    clearHL("setup")
+    -- Nightmare / Till death added extra cups: go back to the cups you had before the game
+    if g.BaseCups then
+        for i = #cups, 1, -1 do cups[i] = nil end
+        for i, c in ipairs(g.BaseCups) do cups[i] = c end
+        g.BaseCups = nil
+    end
     if Game == g then Game = nil end
     State = (#cups >= CONFIG.CupMin) and "Ready" or "Setup"
     task.delay(6, function()
@@ -1016,19 +1082,78 @@ local function newGame(player)
         Hand = { check = 0, doublefist = 0, cooloff = 0, swap = 0 },
         PlayerDone = false, DoubleFist = false, CheckUsed = false,
         CardBusy = false, SwapTarget = nil,
+        Diff = "casual", DiffCfg = DIFFS.casual, MaxCups = nil, BaseCups = nil,
+        Curse = false, CursePending = false,
         SetHost = function() end, SetPlayer = function() end,
     }
 end
 
 -- Roles: toxic, safe, anti (green, -5%), card (orange, +1 card).
 -- Green and orange cups only replace extra safe cups, so at least one plain safe cup always stays.
+-- cups that add no toxification when picked (the black trick cup is not "safe": it curses the next round)
+local function isHarmless(role)
+    return role ~= "toxic" and role ~= "trick"
+end
+
+-- Nightmare / Till death: only 1 safe cup. Once Femme reaches Milestone1 the safe cup is doubled (2).
+-- At Milestone2: 2 safe cups (CONFIG.TripleSafeChance for 3) plus exactly one anti-toxic cup every shuffle.
+-- There is always at least one toxic cup, so on small boards the safe count is trimmed.
+-- Till death also hides one black trick cup (it replaces a toxic cup when there are 2 or more).
+local function buildRolesBrutal(g)
+    local d = g.DiffCfg
+    local n = #cups
+    local safe, anti = 1, 0
+    if g.Hit50 then
+        safe = (math.random() < CONFIG.TripleSafeChance) and 3 or 2
+        anti = 1
+    elseif g.Hit30 then
+        safe = 2
+    end
+    while safe + anti > n - 1 do
+        if safe > 1 then
+            safe = safe - 1
+        elseif anti > 0 then
+            anti = anti - 1
+        else
+            break
+        end
+    end
+    local roles = {}
+    for _ = 1, anti do roles[#roles + 1] = "anti" end
+    for _ = 1, safe do roles[#roles + 1] = "safe" end
+    while #roles < n do roles[#roles + 1] = "toxic" end
+    -- orange (card) cup: replaces one extra safe cup, so a plain safe cup always stays
+    if safe >= 2 and math.random() < (d.CardChance or CONFIG.CardChance) then
+        for i, r in ipairs(roles) do
+            if r == "safe" then
+                roles[i] = "card"
+                break
+            end
+        end
+    end
+    -- Till death: the black trick cup
+    if d.BlackCup and math.random() < CONFIG.BlackCupChance then
+        local toxicIdx = {}
+        for i, r in ipairs(roles) do
+            if r == "toxic" then toxicIdx[#toxicIdx + 1] = i end
+        end
+        if #toxicIdx >= 2 then
+            roles[toxicIdx[math.random(#toxicIdx)]] = "trick"
+        end
+    end
+    shuffle(roles)
+    return roles
+end
+
 local function buildRoles(g)
+    local d = g.DiffCfg
+    if d.Brutal then return buildRolesBrutal(g) end
     local n = #cups
     local toxicCount = 1
     if g.Hard and n >= 3 and math.random() < CONFIG.HardModeChance then toxicCount = 2 end
     local roles = {}
     for i = 1, n do roles[i] = (i <= toxicCount) and "toxic" or "safe" end
-    local specials = { { "anti", CONFIG.GreenChance }, { "card", CONFIG.CardChance } }
+    local specials = { { "anti", CONFIG.GreenChance }, { "card", d.CardChance or CONFIG.CardChance } }
     shuffle(specials)
     for _, s in ipairs(specials) do
         local safeIdx = {}
@@ -1047,8 +1172,119 @@ local function refreshSafeHL(g)
     clearHL("safe")
     if not g.ShowSafe then return end
     for i, cup in ipairs(cups) do
-        if g.Roles[i] ~= "toxic" then addHL("safe", cup, Color3.fromRGB(80, 255, 120)) end
+        if isHarmless(g.Roles[i]) then addHL("safe", cup, Color3.fromRGB(80, 255, 120)) end
     end
+end
+
+------------------------------------------------------------------------ DIFFICULTY
+-- After /start the script asks "Choose difficulty" and the player says one of them (see DIFFS at the top).
+-- Nightmare / Till death: the script picks 3-6 cups at random and gives YOU the "extra cup" tool to add them.
+
+-- what the player said -> a key of DIFFS
+local function difficultyKey(cmd)
+    local flat = string.gsub(cmd, "[^%w]", "")
+    local map = {
+        casual = "casual", hard = "hard", difficult = "difficult", nightmare = "nightmare",
+        tilldeath = "tilldeath", tildeath = "tilldeath", till = "tilldeath", death = "tilldeath",
+    }
+    return map[flat]
+end
+
+-- last step of picking a difficulty: roll the cups and ask "Lock in or Change?"
+local function askLockIn(g)
+    if not isLive(g) then return end
+    removeTool("extra")
+    clearHL("setup")
+    g.PreRoles = buildRoles(g)
+    State = "Confirm"
+    say(MSG.LockPrompt)
+end
+
+-- the "extra cup" tool: tap a brick to add it as a cup (tap a cup again to remove it)
+local function toggleExtraCup(part)
+    local g = Game
+    if not (g and g.Alive and State == "ExtraCups") then return end
+    if not (part and part:IsA("BasePart")) then return end
+    local model = part:FindFirstAncestorOfClass("Model")
+    if model and Players:GetPlayerFromCharacter(model) then return end
+    local idx = cupIndexOf(part)
+    if idx then
+        table.remove(cups, idx)
+    else
+        if #cups >= g.MaxCups then
+            notify("That's already " .. g.MaxCups .. " cups. Tap a cup again to remove it.")
+            return
+        end
+        cups[#cups + 1] = part
+        if not isOwnBrick(part) then
+            notify("Heads up: that isn't one of your bricks, the paint tool may not recolor it.")
+        end
+    end
+    rebuildSetupHL()
+    if #cups >= g.MaxCups then
+        askLockIn(g)
+    else
+        notify(string.format("Cups: %d/%d. Tap %d more with the extra cup tool.", #cups, g.MaxCups, g.MaxCups - #cups))
+    end
+end
+
+local function giveExtraCupTool()
+    removeTool("extra")
+    local tool = Instance.new("Tool")
+    tool.Name = "extra cup"
+    tool.RequiresHandle = false
+    tool.CanBeDropped = false
+    tool.ToolTip = "Tap a brick to add an extra cup (tap a cup again to remove it)"
+    tool.Activated:Connect(function() toggleExtraCup(getTarget()) end)
+    tool.Parent = LocalPlayer:WaitForChild("Backpack")
+    tools.extra = tool
+end
+
+-- /go (host): carry on with the cups you've already placed (3 or more)
+local function hostGo()
+    local g = Game
+    if not (g and g.Alive and State == "ExtraCups") then return end
+    if #cups < 3 then
+        notify("You need at least 3 cups for this difficulty.")
+        return
+    end
+    askLockIn(g)
+end
+
+local function chooseDifficulty(g, key)
+    if State ~= "Difficulty" or not isLive(g) then return end
+    local d = DIFFS[key]
+    if not d then return end
+    State = "Preparing"
+    g.Diff = key
+    g.DiffCfg = d
+    say(diffDesc(key))
+    if not isLive(g) then return end
+
+    if not d.Brutal then
+        askLockIn(g)
+        return
+    end
+
+    -- Nightmare / Till death: random number of cups (3-6); you add the extra ones with the "extra cup" tool
+    local lo = math.max(3, CONFIG.NightmareCupMin)
+    local hi = math.min(6, math.max(lo, CONFIG.NightmareCupMax))
+    g.MaxCups = math.random(lo, hi)
+    g.BaseCups = {}
+    for i, c in ipairs(cups) do g.BaseCups[i] = c end
+    say(string.format(MSG.BrutalCups, g.MaxCups))
+    if not isLive(g) then return end
+    if #cups >= g.MaxCups then
+        askLockIn(g)
+        return
+    end
+    say(MSG.ExtraCupsWait)
+    if not isLive(g) then return end
+    State = "ExtraCups"
+    rebuildSetupHL()
+    giveExtraCupTool()
+    notify(string.format("%s: %d cups this game, you have %d. Tap %d more bricks with the extra cup tool (or say /go to start with 3+ cups).",
+        d.Name, g.MaxCups, #cups, g.MaxCups - #cups))
 end
 
 local function newRound(g)
@@ -1063,6 +1299,8 @@ local function newRound(g)
     clearHL("pick")
     clearHL("safe")
     clearHL("swap")
+    g.Curse = g.CursePending       -- the black cup's trick: toxic cups hit harder for this one round
+    g.CursePending = false
     g.Roles = g.PreRoles or buildRoles(g)
     g.PreRoles = nil
     for i, cup in ipairs(cups) do
@@ -1166,7 +1404,8 @@ local function choiceIndex(cmd)
     local n = #cups
     local mid = math.ceil(n / 2)
     local map = {
-        ["1"] = 1, ["2"] = 2, ["3"] = 3, one = 1, two = 2, three = 3,
+        ["1"] = 1, ["2"] = 2, ["3"] = 3, ["4"] = 4, ["5"] = 5, ["6"] = 6,
+        one = 1, two = 2, three = 3, four = 4, five = 5, six = 6,
         left = 1, front = mid, middle = mid, center = mid, right = n,
     }
     local k = map[cmd]
@@ -1174,7 +1413,7 @@ local function choiceIndex(cmd)
     return nil
 end
 
--- Feeme's own cup swap (unlocked at Milestone2)
+-- Femme's own cup swap (unlocked at Milestone2)
 local function swapRoles(g, a, b)
     g.Roles[a], g.Roles[b] = g.Roles[b], g.Roles[a]
     refreshSafeHL(g)
@@ -1270,7 +1509,7 @@ local function sleepLive(g, t)
     return isLive(g)
 end
 
--- /auto: Feeme's pick is made for you after a short, human-looking pause. If the goddess blessing is showing
+-- /auto: Femme's pick is made for you after a short, human-looking pause. If the goddess blessing is showing
 -- the safe cups (or HideCupRoles is off) it prefers a safe cup, otherwise it picks randomly.
 local function autoPickHost(g)
     task.wait(CONFIG.AutoDelayMin + math.random() * math.max(0, CONFIG.AutoDelayMax - CONFIG.AutoDelayMin))
@@ -1280,7 +1519,7 @@ local function autoPickHost(g)
     for i = 1, #cups do
         if not takenBy(g, i) then
             free[#free + 1] = i
-            if sees and g.Roles[i] ~= "toxic" then safe[#safe + 1] = i end
+            if sees and isHarmless(g.Roles[i]) then safe[#safe + 1] = i end
         end
     end
     local pool = (#safe > 0) and safe or free
@@ -1314,7 +1553,7 @@ local function setAuto(arg)
         Auto.On = not Auto.On
     end
     if Auto.On then
-        notify("Auto mode ON: the script picks Feeme's cups for you. Say /auto again to turn it off.")
+        notify("Auto mode ON: the script picks Femme's cups for you. Say /auto again to turn it off.")
     else
         notify("Auto mode OFF: you pick your own cups.")
     end
@@ -1348,6 +1587,9 @@ local function revealCup(idx, role)
         elseif role == "card" then
             paint(cup, COLORS.Orange, PAINT.Neon)
             flash = CONFIG.OrangeFlashTime
+        elseif role == "trick" then
+            paint(cup, COLORS.Black, PAINT.Neon)
+            flash = CONFIG.FlashTime
         else
             return
         end
@@ -1392,8 +1634,8 @@ local function cardNames()
     return table.concat(names, ", ")
 end
 
--- Swap! card: Feeme is blindfolded, the player touches a cup to move the toxic role onto it
--- (it flashes red), then Feeme is unblinded and picks.
+-- Swap! card: Femme is blindfolded, the player touches a cup to move the toxic role onto it
+-- (it flashes red), then Femme is unblinded and picks.
 local function runSwap(g)
     g.Hand.swap = g.Hand.swap - 1
 
@@ -1526,6 +1768,14 @@ local function playCard(g, id)
 end
 
 ------------------------------------------------------------------------ ROUND RESOLUTION
+-- how much a toxic cup adds to a meter: depends on the difficulty (and on the black cup's trick)
+local function gainFor(g, who)
+    local d = g.DiffCfg
+    local base = (who == "host") and d.HostGain or d.PlayerGain
+    if g.Curse then base = base + CONFIG.BlackCupBonus end
+    return base
+end
+
 -- returns true when the game is over
 local function resolveRound(g)
     local picks = {}
@@ -1552,7 +1802,7 @@ local function resolveRound(g)
         local role = g.Roles[idx]
         if role == "toxic" then
             spoke = true
-            g.P = math.min(100, g.P + CONFIG.ToxicGain)
+            g.P = math.min(100, g.P + gainFor(g, "player"))
             g.SetPlayer(g.P)
             say(string.format(MSG.Intoxicated, g.P))
         elseif role == "anti" then
@@ -1564,21 +1814,28 @@ local function resolveRound(g)
             spoke = true
             giveRandomCard(g)
             say(MSG.EarnedCard)
+        elseif role == "trick" then
+            spoke = true
+            g.CursePending = true
+            say(string.format(MSG.BlackPicked, CONFIG.BlackCupBonus))
         end
         if not isLive(g) then return true end
     end
     if #picks > 0 and not spoke then say(MSG.PlayerSafe) end
     if not isLive(g) then return true end
 
-    -- Feeme
+    -- Femme
     if hRole == "toxic" then
-        g.H = math.min(100, g.H + CONFIG.ToxicGain)
+        g.H = math.min(100, g.H + gainFor(g, "host"))
         g.SetHost(g.H)
         say(MSG.Blehh[math.random(#MSG.Blehh)])
-        say(string.format(MSG.FeemeMeter, g.H))
+        say(string.format(MSG.FemmeMeter, g.H))
     elseif hRole == "anti" then
         g.H = math.max(0, g.H - CONFIG.AntiDrop)
         g.SetHost(g.H)
+    elseif hRole == "trick" then
+        g.CursePending = true
+        say(string.format(MSG.BlackPicked, CONFIG.BlackCupBonus))
     end
     if not isLive(g) then return true end
 
@@ -1586,13 +1843,18 @@ local function resolveRound(g)
     if not g.Hit30 and g.H >= CONFIG.Milestone1 then
         g.Hit30 = true
         task.spawn(playEmote, EMOTES.Excited, 3)
-        say(MSG.Feeme30)
-        g.Hard = true
-        say(MSG.Hard)
+        say(MSG.Femme30)
+        if g.DiffCfg.Brutal then
+            say(MSG.SafeDoubled)
+        else
+            g.Hard = true
+            say(MSG.Hard)
+        end
     end
     if not g.Hit50 and g.H >= CONFIG.Milestone2 then
         g.Hit50 = true
-        say(MSG.Feeme50) -- a list: falls back to the next line if Roblox tags the first
+        say(MSG.Femme50) -- a list: falls back to the next line if Roblox tags the first
+        if g.DiffCfg.Brutal then say(MSG.SafeBoost) end
     end
     if not isLive(g) then return true end
 
@@ -1642,7 +1904,7 @@ local function runGame(g)
 
         beginTurn(g, "host")
         if not Auto.On then
-            notify("Your turn: say 1/2/3, left/front/right, or touch a cup.")
+            notify("Your turn: say a cup number (1, 2, 3...), left/front/right, or touch a cup.")
         end
         if not awaitPick(g, "host") then return end
 
@@ -1790,6 +2052,8 @@ local function handleChat(player, text)
             abortGame("Game stopped.")
         elseif word == "auto" then
             setAuto(arg)
+        elseif word == "go" then
+            hostGo()
         elseif handleShared(word, arg) then
             return
         elseif g and g.Chooser == "host" then
@@ -1835,9 +2099,8 @@ local function handleChat(player, text)
             say("Which card? " .. cardNames() .. ". Example: /draw cool off!")
         end
     elseif word == "start" and State == "Lobby" then
-        State = "Confirm"
-        g.PreRoles = buildRoles(g)
-        say(MSG.LockPrompt)
+        State = "Difficulty"
+        say(MSG.ChooseDifficulty) -- a list: falls back to the next line if Roblox tags the first
     elseif (word == "lock" or word == "lockin") and State == "Confirm" then
         State = "Playing"
         buildGui(g)
@@ -1859,6 +2122,9 @@ local function handleChat(player, text)
         if not isLive(g) then return end
         State = "Confirm"
         say(MSG.LockPrompt)
+    elseif State == "Difficulty" then
+        local key = difficultyKey(cmd)
+        if key then chooseDifficulty(g, key) end
     elseif g.Chooser == "player" or g.Chooser == "swap" then
         local k = choiceIndex(cmd)
         if k then submitChoice(g.Chooser, g.Order[k]) end
@@ -1908,6 +2174,7 @@ end)
 conns[#conns + 1] = LocalPlayer.CharacterAdded:Connect(function()
     task.wait(1)
     if wantCup then giveCupTool() end
+    if State == "ExtraCups" and Game then giveExtraCupTool() end
 end)
 
 -- touch-to-pick (polls every 0.1s)
@@ -1946,6 +2213,7 @@ env.DGR_Cleanup = function()
     if helpGui then pcall(function() helpGui:Destroy() end) end
     removeTool("cup")
     removeTool("swap")
+    removeTool("extra")
     for k in pairs(HL) do clearHL(k) end
     env.DGR_Cleanup = nil
 end
