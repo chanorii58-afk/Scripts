@@ -7,6 +7,8 @@
         /stop      abort the current game
         /auto      toggle auto mode: the script picks Femme's cups for you (/auto on, /auto off)
         /go        Nightmare / Till death: carry on with the cups you already placed (3 or more) instead of waiting for all of them
+        /2v1       toggle 2v1 mode: TWO players drink with Femme (/2v1 on, /2v1 off). Needs 3+ cups. Both say /play.
+        /host reset   clears every cup, then you place new ones
         /meters    show both meters in chat
         /hand      show the player's cards in chat
         /cardinfo (card)
@@ -36,6 +38,11 @@
     finished game, added up (the points a player earned from Femme).
 
     If the new Roblox chat swallows a slash command, type it without the slash.
+
+    INTRO + TITLE: when the script loads it shows an intro (decal, "Drunken Goddess Reflux", "created by: ...";
+    tap/click to skip) and puts an animated "Femme Soule" title like a Roblox name tag above the account named in CONFIG.TitleAccount, with a
+    decal on top that changes at random every few seconds. Everything is in CONFIG (IntroEnabled, TitleEnabled,
+    Decals, ...). These are GUIs on YOUR screen, so only you see them (Roblox doesn't send client-made GUIs to others).
 
     CHAT FILTER NOTE: Roblox hashtags some words and I can't see which one it dislikes. The welcome message
     is split into two short lines (MSG.Welcome) so you can see which half gets tagged, and it no longer says
@@ -100,6 +107,19 @@ local CONFIG = {
     TripleSafeChance = 0.10, -- Nightmare / Till death once Femme >= Milestone2: chance of 3 safe cups instead of 2
     BlackCupChance = 1.0,    -- Till death: chance per round that a black trick cup is among the cups
     BlackCupBonus = 5,       -- Till death: extra toxification toxic cups give the round after the black cup is picked
+    ConfirmTimeout = 60,     -- every shuffle: seconds the player(s) have to say "lock in" / "change" before it locks in by itself (0 = wait forever)
+    IntroEnabled = true,     -- show the intro when the script loads
+    IntroTime = 4.5,         -- seconds the intro stays up (tap/click to skip)
+    IntroTitle = "Drunken Goddess Reflux",
+    CreditText = "created by: SofiAkira",
+    IntroDecal = 128377740678279, -- the decal in the intro
+    TitleEnabled = true,     -- the animated title (only shown above TitleAccount)
+    TitleAccount = "warmachine12908", -- the account (username) that gets the title, no matter who runs the script
+    TitleText = "Femme Soule",
+    TitleHeight = 3.6,       -- studs above that account's head (raise it if it overlaps the head)
+    Decals = { 128377740678279, 103435434931559, 81150204339744, 95246596097919, 91573019090673 },
+    DecalSwapMin = 2,        -- the decal on top of the title changes at random every DecalSwapMin..DecalSwapMax seconds
+    DecalSwapMax = 6,
 }
 
 -- Difficulties (the player picks one after /start). Edit the numbers here.
@@ -157,6 +177,10 @@ local COLORS = {
 local EMOTES = {
     Excited = { Emote = "cheer" },
     Headpat = { Emote = "wave", AnimationId = "" },
+    -- Femme at 50%+ ("whooo" dances, "I don't feel good..." pukes). Paste a puke animation id to use your own
+    -- animation; without one the script bends her forward and makes her heave.
+    Dance = { Emote = "dance" },
+    Puke = { AnimationId = "" },
 }
 
 local MSG = {
@@ -201,7 +225,7 @@ local MSG = {
     Lose50 = "aww come on! I was just getting started!",
     Lose90 = "you did well...",
     Draw = "we're both wasted! It's a draw.",
-    Meters = "Meters - Femme: %d%% | %s: %d%%",
+    Meters = "Meters - %s",
     NoCards = "You have no cards.",
     Hand = "Cards (%d): %s",
     CheckUsed = "Check! The toxic cup is revealed.",
@@ -210,6 +234,16 @@ local MSG = {
     SwapUsed = "Swap! Femme is blindfolded...",
     RulesMore = "Use /page %d for more rules, or /start to start.",
     RulesEnd = "That's all the rules! Say /start to start.",
+    -- Femme at 50% or more: instead of "blehh" she says one of these (Do = the emote she does while saying it)
+    Femme50Reactions = {
+        { Say = "Ayaahh!" },
+        { Say = "whooo", Do = "dance" },
+        { Say = "aghh! Blegghh!", Do = "fall" },
+        { Say = "I don't feel good... Blegghhh!", Do = "puke" },
+    },
+    ConfirmTimeout = "Time's up - locked in!",
+    WaitSecond = "2v1 mode! Waiting for a second player. Say /play to join Femme!",
+    CupLost = "A cup got deleted, so the game had to stop. Femme will set the cups again - say /play to start over.",
     -- /leaderboard
     LbAsk = "leaderboard? Okay! Wanna see yours or the top 8?",
     LbHow = "Say \"top 8\" to see the top 8. And \"mine\" to see yours in the leaderboard!",
@@ -237,6 +271,10 @@ local MSG = {
             diffDesc("casual") .. " " .. diffDesc("hard") .. " " .. diffDesc("difficult"),
             diffDesc("nightmare") .. " " .. diffDesc("tilldeath"),
         } },
+        { Title = "2V1", Lines = {
+            "In 2v1 mode two players drink with Femme. You take turns picking different cups, and each of you has your own meter and cards.",
+            "If either of you reaches 100% you both lose. If Femme reaches 100% you both win!",
+        } },
         { Title = "GUIDE", Lines = {
             "Cards are Check, Double-fist, Cool off! and Swap!. You get them from orange cups.",
             "/hand - check the cards in your deck.",
@@ -247,7 +285,7 @@ local MSG = {
             "Check, Double-fist and Swap! are played on your turn before you pick a cup. Cool off! can be played any time.",
         } },
         { Title = "GUIDE", Lines = {
-            "lock in - accepts the shuffle and the game begins.",
+            "lock in - accepts the shuffle. I ask \"Lock in or Change?\" again before every new shuffle.",
             "change - rerolls the shuffle: the cups reshuffle with the light pattern, then you're asked again.",
         } },
         { Title = "GUIDE", Lines = {
@@ -296,7 +334,8 @@ local CARD_MATCH = {
 }
 
 ------------------------------------------------------------------------ STATE
--- States: Idle, Setup, Ready, Lobby, Difficulty, Preparing, ExtraCups, Confirm, Shuffling, Playing
+-- States: Idle, Setup, Ready, Waiting (2v1: waiting for the 2nd player), Lobby, Difficulty, Preparing, ExtraCups,
+--         Confirm, Shuffling, Playing
 local State = "Idle"
 local Game = nil
 local cups = {}
@@ -305,6 +344,7 @@ local wantCup = false
 local HL = { setup = {}, safe = {}, pick = {}, swap = {} }
 local conns = {}
 local Auto = { On = false }  -- /auto: the script picks Femme's cups
+local Mode = { TwoVOne = false }  -- /2v1: two players drink with Femme
 local lbPending = {}         -- userId -> time they said /leaderboard (waiting for "top 8" / "mine")
 
 ------------------------------------------------------------------------ UTILS
@@ -570,6 +610,58 @@ local function ragdollAndFall()
     pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
 end
 
+-- Puking: plays your animation if you pasted an id in EMOTES.Puke, otherwise bends the character forward and heaves.
+local function pukeEmote()
+    local spec = EMOTES.Puke
+    if spec.AnimationId and spec.AnimationId ~= "" then
+        playEmote(spec, 3)
+        task.wait(3)
+        return
+    end
+    local char = LocalPlayer.Character
+    local waist = char and char:FindFirstChild("Waist", true)
+    local neck = char and char:FindFirstChild("Neck", true)
+    if not (waist and waist:IsA("Motor6D")) then return end
+    local w0 = waist.C0
+    local n0 = (neck and neck:IsA("Motor6D")) and neck.C0 or nil
+    pcall(function()
+        TweenService:Create(waist, TweenInfo.new(0.35, Enum.EasingStyle.Sine), { C0 = w0 * CFrame.Angles(math.rad(-40), 0, 0) }):Play()
+        if n0 then
+            TweenService:Create(neck, TweenInfo.new(0.35, Enum.EasingStyle.Sine), { C0 = n0 * CFrame.Angles(math.rad(-25), 0, 0) }):Play()
+        end
+        task.wait(0.4)
+        for _ = 1, 3 do -- heave
+            TweenService:Create(waist, TweenInfo.new(0.18), { C0 = w0 * CFrame.Angles(math.rad(-52), 0, 0) }):Play()
+            task.wait(0.2)
+            TweenService:Create(waist, TweenInfo.new(0.18), { C0 = w0 * CFrame.Angles(math.rad(-36), 0, 0) }):Play()
+            task.wait(0.2)
+        end
+        task.wait(0.5)
+    end)
+    pcall(function() waist.C0 = w0 end)
+    if n0 then pcall(function() neck.C0 = n0 end) end
+end
+
+-- Femme's reaction emote ("dance", "fall" or "puke"). One at a time, and never twice at once.
+local reacting = false
+local function femmeDo(kind)
+    if not kind or reacting then return end
+    reacting = true
+    task.spawn(function()
+        pcall(function()
+            if kind == "dance" then
+                playEmote(EMOTES.Dance, 4)
+                task.wait(4)
+            elseif kind == "fall" then
+                ragdollAndFall()
+            elseif kind == "puke" then
+                pukeEmote()
+            end
+        end)
+        reacting = false
+    end)
+end
+
 ------------------------------------------------------------------------ BLINDFOLD (Swap! card)
 local blindGui = nil
 
@@ -633,6 +725,30 @@ local function isOwnBrick(part)
     return (mine and part:IsDescendantOf(mine)) and true or false
 end
 
+-- A cup only counts while its brick still exists in the workspace. Bricks that were deleted or blown up are
+-- dropped from the list, so they can't block new cups or be picked.
+local function cupAlive(part)
+    return part ~= nil and part.Parent ~= nil and part:IsDescendantOf(workspace)
+end
+
+-- 2v1 needs one cup per picker (2 players + Femme), so at least 3
+local function minCups()
+    if Mode.TwoVOne then return math.max(3, CONFIG.CupMin) end
+    return CONFIG.CupMin
+end
+
+-- removes dead cups from the list, returns how many were removed
+local function pruneCups()
+    local removed = 0
+    for i = #cups, 1, -1 do
+        if not cupAlive(cups[i]) then
+            table.remove(cups, i)
+            removed = removed + 1
+        end
+    end
+    return removed
+end
+
 local function rebuildSetupHL()
     clearHL("setup")
     for _, cup in ipairs(cups) do addHL("setup", cup, Color3.fromRGB(255, 255, 255)) end
@@ -640,12 +756,12 @@ end
 
 local function refreshSetupState()
     rebuildSetupHL()
-    if #cups >= CONFIG.CupMin then
+    if #cups >= minCups() then
         State = "Ready"
         notify(string.format("Cups: %d/%d. Waiting for a player to say /play.", #cups, CONFIG.CupMax))
     else
         State = "Setup"
-        notify(string.format("Cups: %d/%d. Need at least %d.", #cups, CONFIG.CupMax, CONFIG.CupMin))
+        notify(string.format("Cups: %d/%d. Need at least %d.", #cups, CONFIG.CupMax, minCups()))
     end
 end
 
@@ -654,6 +770,7 @@ local function toggleCup(part)
     if not (part and part:IsA("BasePart")) then return end
     local model = part:FindFirstAncestorOfClass("Model")
     if model and Players:GetPlayerFromCharacter(model) then return end
+    pruneCups() -- forget cups whose brick is gone before counting
     local idx = cupIndexOf(part)
     if idx then
         table.remove(cups, idx)
@@ -733,7 +850,7 @@ local function buildGui(g)
     local panel = Instance.new("Frame")
     panel.AnchorPoint = Vector2.new(1, 0.5)
     panel.Position = UDim2.new(1, -8, 0.5, 0)
-    panel.Size = UDim2.fromOffset(150, 84)
+    panel.Size = UDim2.fromOffset(150, 8 + 38 * (1 + #g.Seats))
     panel.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
     panel.BackgroundTransparency = 0.25
     panel.BorderSizePixel = 0
@@ -743,7 +860,9 @@ local function buildGui(g)
     corner.Parent = panel
 
     g.SetHost = makeBar(panel, 6, "Femme")
-    g.SetPlayer = makeBar(panel, 44, g.Player.DisplayName)
+    for i, seat in ipairs(g.Seats) do
+        seat.SetBar = makeBar(panel, 6 + 38 * i, seat.Name)
+    end
     g.Gui = gui
 end
 
@@ -751,21 +870,22 @@ end
 -- A pink "?" button on the left side of your screen. Tap it to show/hide the command list.
 local HELP = {
     { "HOST (you)" },
-    { "/host", "Get the cup tool. Tap a brick to make it a cup (max 3). Tap it again to remove it." },
+    { "/host", "Get the cup tool. Tap a brick to make it a cup (max 3). Tap it again to remove it. Deleted bricks are dropped automatically; /host reset clears every cup." },
     { "/stop", "Abort the current game." },
     { "/auto", "Toggle auto mode: the script picks Femme's cups for you (and uses the goddess blessing). /auto on, /auto off." },
     { "/meters", "Both meters in chat." },
     { "/hand", "The player's cards in chat." },
     { "/go", "Nightmare / Till death: carry on with the cups you already placed (3 or more) instead of waiting for all of them." },
+    { "/2v1", "Toggle 2v1 mode: TWO players drink with Femme (needs 3+ cups). The first player says /play, then the second says /play too. /2v1 on, /2v1 off." },
     { "/cardinfo (card)", "What a card does, in chat." },
     { "1 / 2 / 3  or  left / front / right", "Pick a cup on your turn. Touching a cup works too." },
     { "PLAYER" },
-    { "/play", "Join the game once your cups are set." },
+    { "/play", "Join the game once your cups are set. In 2v1 mode a second player says /play too." },
     { "/rules", "Rules page 1. /rules all sends every page." },
     { "/page (number)", "Another rules page (the rules now include the full command guide)." },
     { "/start", "Begin, after the welcome message. The script then asks the difficulty." },
     { "casual / hard / difficult / nightmare / till death", diffDesc("casual") .. " " .. diffDesc("hard") .. " " .. diffDesc("difficult") .. " " .. diffDesc("nightmare") .. " " .. diffDesc("tilldeath") },
-    { "lock in", "Accepts the shuffle and starts the game." },
+    { "lock in", "Accepts the shuffle. The script asks again before every new shuffle (every round)." },
     { "change", "Rerolls the shuffle: the cups reshuffle with the light pattern, then they get asked again." },
     { "1 / 2 / 3  or  left / front / right", "Pick a cup on their turn. Touching a cup works too." },
     { "/meters", "Both meters in chat." },
@@ -1053,11 +1173,13 @@ local function endGame(g)
     -- Nightmare / Till death added extra cups: go back to the cups you had before the game
     if g.BaseCups then
         for i = #cups, 1, -1 do cups[i] = nil end
-        for i, c in ipairs(g.BaseCups) do cups[i] = c end
+        for _, c in ipairs(g.BaseCups) do
+            if cupAlive(c) then cups[#cups + 1] = c end
+        end
         g.BaseCups = nil
     end
     if Game == g then Game = nil end
-    State = (#cups >= CONFIG.CupMin) and "Ready" or "Setup"
+    State = (#cups >= minCups()) and "Ready" or "Setup"
     task.delay(6, function()
         if g.Gui then pcall(function() g.Gui:Destroy() end) end
     end)
@@ -1073,18 +1195,31 @@ local function abortGame(reason)
     end
 end
 
+local SEAT_COLORS = { Color3.fromRGB(255, 140, 40), Color3.fromRGB(255, 80, 200) } -- pick highlight per player
+
+-- One "seat" per player: 1v1 has one seat, 2v1 has two. Everything a player owns lives in their seat.
+local function newSeat(player, n)
+    return {
+        Player = player, Name = player.DisplayName, Color = SEAT_COLORS[n] or SEAT_COLORS[1],
+        P = 0,
+        Hand = { check = 0, doublefist = 0, cooloff = 0, swap = 0 },
+        Pick = nil, Pick2 = nil, DoubleFist = false, Done = false,
+        SetBar = function() end,
+    }
+end
+
 local function newGame(player)
     return {
         Player = player, Alive = true,
-        P = 0, H = 0, Hard = false, Hit30 = false, Hit50 = false,
+        Seats = { newSeat(player, 1) },
+        H = 0, Hard = false, Hit30 = false, Hit50 = false,
         Round = 0, Roles = {}, Pick = {}, Order = {}, Baseline = {},
-        Chooser = nil, ShowSafe = false, PreRoles = nil, PaintedPink = false,
-        Hand = { check = 0, doublefist = 0, cooloff = 0, swap = 0 },
-        PlayerDone = false, DoubleFist = false, CheckUsed = false,
-        CardBusy = false, SwapTarget = nil,
+        Chooser = nil, Turn = nil, ShowSafe = false, PreRoles = nil, PaintedPink = false,
+        CheckUsed = false, CardBusy = false, SwapTarget = nil,
+        RoundActive = false, Confirming = false, LockedIn = false, ChangeReq = false,
         Diff = "casual", DiffCfg = DIFFS.casual, MaxCups = nil, BaseCups = nil,
         Curse = false, CursePending = false,
-        SetHost = function() end, SetPlayer = function() end,
+        SetHost = function() end,
     }
 end
 
@@ -1207,6 +1342,7 @@ local function toggleExtraCup(part)
     if not (part and part:IsA("BasePart")) then return end
     local model = part:FindFirstAncestorOfClass("Model")
     if model and Players:GetPlayerFromCharacter(model) then return end
+    pruneCups()
     local idx = cupIndexOf(part)
     if idx then
         table.remove(cups, idx)
@@ -1291,16 +1427,21 @@ local function newRound(g)
     g.Round = g.Round + 1
     g.Pick = {}
     g.Chooser = nil
+    g.Turn = nil
     g.ShowSafe = false
-    g.PlayerDone = false
-    g.DoubleFist = false
     g.CheckUsed = false
     g.SwapTarget = nil
+    for _, seat in ipairs(g.Seats) do
+        seat.Pick, seat.Pick2 = nil, nil
+        seat.DoubleFist = false
+        seat.Done = false
+    end
     clearHL("pick")
     clearHL("safe")
     clearHL("swap")
     g.Curse = g.CursePending       -- the black cup's trick: toxic cups hit harder for this one round
     g.CursePending = false
+    if g.PreRoles and #g.PreRoles ~= #cups then g.PreRoles = nil end -- a cup was lost since the roll
     g.Roles = g.PreRoles or buildRoles(g)
     g.PreRoles = nil
     for i, cup in ipairs(cups) do
@@ -1311,6 +1452,37 @@ local function newRound(g)
         end
     end
     g.PaintedPink = false
+    g.RoundActive = true
+end
+
+-- Runs twice a second. If a brick that was counted as a cup is gone (deleted or blown up), drop it.
+-- During a round that stops the game (the roles are tied to the cups); between rounds it just carries on.
+local function checkCups()
+    if #cups == 0 then return end
+    local removed = pruneCups()
+    if removed == 0 then return end
+    local g = Game
+    if not g then
+        rebuildSetupHL()
+        if State == "Setup" or State == "Ready" then
+            State = (#cups >= minCups()) and "Ready" or "Setup"
+        end
+        notify(string.format("%d cup(s) got deleted and were removed. Cups: %d/%d.", removed, #cups, CONFIG.CupMax))
+        return
+    end
+    notify(string.format("%d cup(s) got deleted. Cups left: %d.", removed, #cups))
+    if State == "ExtraCups" then
+        rebuildSetupHL()
+        return
+    end
+    local need = minCups()
+    if g.DiffCfg and g.DiffCfg.Brutal then need = math.max(need, 3) end
+    if g.RoundActive or #cups < need then
+        abortGame("A cup got deleted. Game stopped.")
+        task.spawn(say, MSG.CupLost)
+        return
+    end
+    if g.PreRoles then g.PreRoles = buildRoles(g) end
 end
 
 -- Order cups left-to-right from the chooser's point of view: 1/left, 2/front, 3/right.
@@ -1337,13 +1509,37 @@ local function isTouching(cup, char)
     return #workspace:GetPartBoundsInBox(cf, size, params) > 0
 end
 
--- who: "player", "host", or "swap" (the player touching a cup to toxify it)
-local function charOf(g, who)
-    if who == "host" then return LocalPlayer.Character end
-    return g.Player.Character
+-- the seat that belongs to a Roblox player (nil if they aren't playing)
+local function seatOf(g, player)
+    if not g then return nil end
+    for _, seat in ipairs(g.Seats) do
+        if seat.Player == player then return seat end
+    end
+    return nil
 end
 
-local function beginTurn(g, who)
+-- has any player already picked (or finished their turn) this round?
+local function picksStarted(g)
+    for _, seat in ipairs(g.Seats) do
+        if seat.Pick or seat.Done then return true end
+    end
+    return false
+end
+
+-- in 2v1 every line says who it is about ("Bob: Safe!")
+local function tagged(g, seat, text)
+    if #g.Seats > 1 then return seat.Name .. ": " .. text end
+    return text
+end
+
+-- who: "player" (a seat picking), "host", or "swap" (a seat touching a cup to toxify it). g.Turn = whose seat.
+local function charOf(g, who)
+    if who == "host" then return LocalPlayer.Character end
+    return g.Turn and g.Turn.Player.Character or nil
+end
+
+local function beginTurn(g, who, seat)
+    g.Turn = (who ~= "host") and seat or nil
     local char = charOf(g, who)
     g.Order = computeOrder(char)
     g.Baseline = {}
@@ -1357,11 +1553,15 @@ local function beginTurn(g, who)
 end
 
 local function takenBy(g, idx)
-    return g.Pick.player == idx or g.Pick.player2 == idx or g.Pick.host == idx
+    if g.Pick.host == idx then return true end
+    for _, seat in ipairs(g.Seats) do
+        if seat.Pick == idx or seat.Pick2 == idx then return true end
+    end
+    return false
 end
 
-local function finishPlayerPick(g)
-    g.PlayerDone = true
+local function finishSeatPick(g, seat)
+    seat.Done = true
     g.Chooser = nil
 end
 
@@ -1369,6 +1569,7 @@ local function submitChoice(who, idx)
     local g = Game
     if not (g and g.Alive and idx and cups[idx]) then return end
     if g.Chooser ~= who then return end
+    local seat = g.Turn
 
     if who == "swap" then
         g.SwapTarget = idx
@@ -1382,16 +1583,17 @@ local function submitChoice(who, idx)
     end
 
     if who == "player" then
-        if not g.Pick.player then
-            g.Pick.player = idx
+        if not seat then return end
+        if not seat.Pick then
+            seat.Pick = idx
             removeTool("swap")
             clearHL("swap")
-            addHL("pick", cups[idx], Color3.fromRGB(255, 140, 40))
-            if not g.DoubleFist then finishPlayerPick(g) end
-        elseif g.DoubleFist and not g.Pick.player2 then
-            g.Pick.player2 = idx
-            addHL("pick", cups[idx], Color3.fromRGB(255, 140, 40))
-            finishPlayerPick(g)
+            addHL("pick", cups[idx], seat.Color)
+            if not seat.DoubleFist then finishSeatPick(g, seat) end
+        elseif seat.DoubleFist and not seat.Pick2 then
+            seat.Pick2 = idx
+            addHL("pick", cups[idx], seat.Color)
+            finishSeatPick(g, seat)
         end
     else
         g.Pick.host = idx
@@ -1429,7 +1631,7 @@ end
 local function autoSwap(g, tool)
     local t0 = os.clock()
     while isLive(g) and tools.swap == tool and os.clock() - t0 < CONFIG.SwapWindow - 0.5 do
-        if g.CheckUsed and not g.Pick.player and not g.PlayerDone then
+        if g.CheckUsed and not picksStarted(g) then
             local from, others = nil, {}
             for i, r in ipairs(g.Roles) do
                 if r == "toxic" then
@@ -1459,7 +1661,7 @@ local function giveSwapTool(g)
     tool.CanBeDropped = false
     tool.ToolTip = "Tap one cup, then another, to swap them"
     tool.Activated:Connect(function()
-        if not isLive(g) or g.Pick.player or g.PlayerDone then return end
+        if not isLive(g) or picksStarted(g) then return end
         local idx = cupIndexOf(getTarget())
         if not idx then return end
         if not sel then
@@ -1491,7 +1693,7 @@ local function giveSwapTool(g)
 end
 
 local function startAbilities(g)
-    if not g.Hit50 or g.Pick.player or g.PlayerDone then return end
+    if not g.Hit50 or picksStarted(g) then return end
     if math.random() < CONFIG.SeeSafeChance then
         g.ShowSafe = true
         refreshSafeHL(g)
@@ -1559,13 +1761,13 @@ local function setAuto(arg)
     end
 end
 
--- The player's turn ends when their pick(s) are made, or when the Swap! card replaces the pick.
-local function awaitPlayerTurn(g)
+-- A player's turn ends when their pick(s) are made, or when the Swap! card replaces the pick.
+local function awaitSeatTurn(g, seat)
     local prompted = false
-    while isLive(g) and not g.PlayerDone do
-        if g.DoubleFist and g.Pick.player and not g.Pick.player2 and not prompted then
+    while isLive(g) and not seat.Done do
+        if seat.DoubleFist and seat.Pick and not seat.Pick2 and not prompted then
             prompted = true
-            say(MSG.ChooseAnother)
+            say(tagged(g, seat, MSG.ChooseAnother))
         end
         task.wait(0.05)
     end
@@ -1599,26 +1801,26 @@ local function revealCup(idx, role)
 end
 
 ------------------------------------------------------------------------ CARDS
-local function giveRandomCard(g)
+local function giveRandomCard(seat)
     local total = 0
     for _, id in ipairs(CARD_ORDER) do total = total + CARDS[id].Weight end
     local r = math.random() * total
     for _, id in ipairs(CARD_ORDER) do
         r = r - CARDS[id].Weight
         if r <= 0 then
-            g.Hand[id] = g.Hand[id] + 1
+            seat.Hand[id] = seat.Hand[id] + 1
             return id
         end
     end
     local last = CARD_ORDER[#CARD_ORDER]
-    g.Hand[last] = g.Hand[last] + 1
+    seat.Hand[last] = seat.Hand[last] + 1
     return last
 end
 
-local function handText(g)
+local function handText(seat)
     local parts, total = {}, 0
     for _, id in ipairs(CARD_ORDER) do
-        local n = g.Hand[id]
+        local n = seat.Hand[id]
         if n > 0 then
             parts[#parts + 1] = CARDS[id].Name .. " x" .. n
             total = total + n
@@ -1636,8 +1838,8 @@ end
 
 -- Swap! card: Femme is blindfolded, the player touches a cup to move the toxic role onto it
 -- (it flashes red), then Femme is unblinded and picks.
-local function runSwap(g)
-    g.Hand.swap = g.Hand.swap - 1
+local function runSwap(g, seat)
+    seat.Hand.swap = seat.Hand.swap - 1
 
     if g.CheckUsed then
         g.CheckUsed = false
@@ -1648,7 +1850,7 @@ local function runSwap(g)
 
     setBlind(true)
     say(MSG.SwapUsed)
-    beginTurn(g, "swap")
+    beginTurn(g, "swap", seat)
     say(MSG.TouchToxify)
 
     local t0 = os.clock()
@@ -1681,7 +1883,7 @@ local function runSwap(g)
         end
         refreshSafeHL(g)
     else
-        g.Hand.swap = g.Hand.swap + 1 -- nobody touched a cup: card goes back to the hand
+        seat.Hand.swap = seat.Hand.swap + 1 -- nobody touched a cup: card goes back to the hand
         say("Swap! timed out. The card is back in your hand.")
     end
 
@@ -1691,18 +1893,18 @@ local function runSwap(g)
     if target then
         notify("The cups are shuffled. Pick the SAFE cup!")
         if CONFIG.SwapSkipsPick then
-            finishPlayerPick(g)
+            finishSeatPick(g, seat)
             return
         end
     end
-    beginTurn(g, "player")
+    beginTurn(g, "player", seat)
 end
 
-local function playCard(g, id)
+local function playCard(g, seat, id)
     local def = CARDS[id]
     if State ~= "Playing" or not isLive(g) then return end
-    if (g.Hand[id] or 0) <= 0 then
-        say("You don't have the " .. def.Name .. " card. Check /hand")
+    if (seat.Hand[id] or 0) <= 0 then
+        say(tagged(g, seat, "You don't have the " .. def.Name .. " card. Check /hand"))
         return
     end
 
@@ -1718,19 +1920,19 @@ local function playCard(g, id)
 
     local ok, err = pcall(function()
         if id == "cooloff" then
-            if g.P <= 0 then
-                say("Your meter is already at 0%.")
+            if seat.P <= 0 then
+                say(tagged(g, seat, "Your meter is already at 0%."))
                 return
             end
-            g.Hand.cooloff = g.Hand.cooloff - 1
-            g.P = math.max(0, g.P - CONFIG.CoolOffAmount)
-            g.SetPlayer(g.P)
-            say(string.format(MSG.CoolUsed, CONFIG.CoolOffAmount, g.P))
+            seat.Hand.cooloff = seat.Hand.cooloff - 1
+            seat.P = math.max(0, seat.P - CONFIG.CoolOffAmount)
+            seat.SetBar(seat.P)
+            say(tagged(g, seat, string.format(MSG.CoolUsed, CONFIG.CoolOffAmount, seat.P)))
             return
         end
 
-        -- the other cards are played on your turn, before you pick
-        if g.Chooser ~= "player" or g.PlayerDone or g.Pick.player then
+        -- the other cards are played on your own turn, before you pick
+        if g.Chooser ~= "player" or g.Turn ~= seat or seat.Done or seat.Pick then
             say("Play that card on your turn, before you pick a cup.")
             return
         end
@@ -1740,26 +1942,32 @@ local function playCard(g, id)
                 say("The toxic cup is already revealed.")
                 return
             end
-            g.Hand.check = g.Hand.check - 1
+            seat.Hand.check = seat.Hand.check - 1
             g.CheckUsed = true
-            say(MSG.CheckUsed)
+            say(tagged(g, seat, MSG.CheckUsed))
             for i, role in ipairs(g.Roles) do
                 if role == "toxic" then paint(cups[i], COLORS.Red, PAINT.Toxic) end
             end
         elseif id == "doublefist" then
-            if g.DoubleFist then
+            if seat.DoubleFist then
                 say("Double-fist is already active.")
                 return
             end
-            if #cups < 3 then
-                say("Double-fist needs 3 cups.")
+            -- every picker needs a cup of their own: all players + Femme, plus one extra per Double-fist
+            local doubles = 0
+            for _, s2 in ipairs(g.Seats) do
+                if s2.DoubleFist then doubles = doubles + 1 end
+            end
+            local needed = #g.Seats + 1 + doubles + 1
+            if #cups < needed then
+                say(string.format("Double-fist needs %d cups.", needed))
                 return
             end
-            g.Hand.doublefist = g.Hand.doublefist - 1
-            g.DoubleFist = true
-            say(MSG.DoubleUsed)
+            seat.Hand.doublefist = seat.Hand.doublefist - 1
+            seat.DoubleFist = true
+            say(tagged(g, seat, MSG.DoubleUsed))
         elseif id == "swap" then
-            runSwap(g)
+            runSwap(g, seat)
         end
     end)
 
@@ -1778,13 +1986,13 @@ end
 
 -- returns true when the game is over
 local function resolveRound(g)
-    local picks = {}
-    if g.Pick.player then picks[#picks + 1] = g.Pick.player end
-    if g.Pick.player2 then picks[#picks + 1] = g.Pick.player2 end
+    -- show what was picked
+    for _, seat in ipairs(g.Seats) do
+        if seat.Pick then revealCup(seat.Pick, g.Roles[seat.Pick]) end
+        if seat.Pick2 then revealCup(seat.Pick2, g.Roles[seat.Pick2]) end
+    end
     local hi = g.Pick.host
     local hRole = hi and g.Roles[hi]
-
-    for _, idx in ipairs(picks) do revealCup(idx, g.Roles[idx]) end
     revealCup(hi, hRole)
 
     if g.CheckUsed then
@@ -1796,39 +2004,51 @@ local function resolveRound(g)
         end)
     end
 
-    -- player
-    local spoke = false
-    for _, idx in ipairs(picks) do
-        local role = g.Roles[idx]
-        if role == "toxic" then
-            spoke = true
-            g.P = math.min(100, g.P + gainFor(g, "player"))
-            g.SetPlayer(g.P)
-            say(string.format(MSG.Intoxicated, g.P))
-        elseif role == "anti" then
-            spoke = true
-            g.P = math.max(0, g.P - CONFIG.AntiDrop)
-            g.SetPlayer(g.P)
-            say(string.format(MSG.Refreshed, g.P))
-        elseif role == "card" then
-            spoke = true
-            giveRandomCard(g)
-            say(MSG.EarnedCard)
-        elseif role == "trick" then
-            spoke = true
-            g.CursePending = true
-            say(string.format(MSG.BlackPicked, CONFIG.BlackCupBonus))
+    -- players (in turn order)
+    for _, seat in ipairs(g.Seats) do
+        local picks = {}
+        if seat.Pick then picks[#picks + 1] = seat.Pick end
+        if seat.Pick2 then picks[#picks + 1] = seat.Pick2 end
+        local spoke = false
+        for _, idx in ipairs(picks) do
+            local role = g.Roles[idx]
+            if role == "toxic" then
+                spoke = true
+                seat.P = math.min(100, seat.P + gainFor(g, "player"))
+                seat.SetBar(seat.P)
+                say(tagged(g, seat, string.format(MSG.Intoxicated, seat.P)))
+            elseif role == "anti" then
+                spoke = true
+                seat.P = math.max(0, seat.P - CONFIG.AntiDrop)
+                seat.SetBar(seat.P)
+                say(tagged(g, seat, string.format(MSG.Refreshed, seat.P)))
+            elseif role == "card" then
+                spoke = true
+                giveRandomCard(seat)
+                say(tagged(g, seat, MSG.EarnedCard))
+            elseif role == "trick" then
+                spoke = true
+                g.CursePending = true
+                say(string.format(MSG.BlackPicked, CONFIG.BlackCupBonus))
+            end
+            if not isLive(g) then return true end
         end
+        if #picks > 0 and not spoke then say(tagged(g, seat, MSG.PlayerSafe)) end
         if not isLive(g) then return true end
     end
-    if #picks > 0 and not spoke then say(MSG.PlayerSafe) end
-    if not isLive(g) then return true end
 
     -- Femme
     if hRole == "toxic" then
         g.H = math.min(100, g.H + gainFor(g, "host"))
         g.SetHost(g.H)
-        say(MSG.Blehh[math.random(#MSG.Blehh)])
+        if g.H >= CONFIG.Milestone2 then
+            -- 50% or more: instead of "blehh" she reacts (with an emote)
+            local r = MSG.Femme50Reactions[math.random(#MSG.Femme50Reactions)]
+            if g.H < 100 then femmeDo(r.Do) end -- at 100% the game-over animation plays instead
+            say(r.Say)
+        else
+            say(MSG.Blehh[math.random(#MSG.Blehh)])
+        end
         say(string.format(MSG.FemmeMeter, g.H))
     elseif hRole == "anti" then
         g.H = math.max(0, g.H - CONFIG.AntiDrop)
@@ -1858,12 +2078,21 @@ local function resolveRound(g)
     end
     if not isLive(g) then return true end
 
-    -- end of game
-    local pLost, hLost = g.P >= 100, g.H >= 100
+    -- end of game: in 2v1 the players share their fate (either one hitting 100% ends it)
+    local pLost, hLost = false, g.H >= 100
+    local loser = g.Seats[1]
+    for _, seat in ipairs(g.Seats) do
+        if seat.P >= 100 then
+            pLost = true
+            loser = seat
+        end
+    end
     if not (pLost or hLost) then return false end
 
-    -- leaderboard: auto-updated and saved to the file when a game finishes
-    pcall(recordResult, g.Player, g.H, hLost and not pLost)
+    -- leaderboard: auto-updated and saved to the file when a game finishes (every player gets the result)
+    for _, seat in ipairs(g.Seats) do
+        pcall(recordResult, seat.Player, g.H, hLost and not pLost)
+    end
 
     if pLost and hLost then
         say(MSG.Draw)
@@ -1871,7 +2100,7 @@ local function resolveRound(g)
         task.spawn(ragdollAndFall)
         say(MSG.HostLose)
     elseif g.H >= 90 then
-        task.spawn(headpat, g.Player)
+        task.spawn(headpat, loser.Player)
         say(MSG.Lose90)
     elseif g.H >= 50 then
         task.spawn(playEmote, EMOTES.Excited, 3)
@@ -1883,24 +2112,63 @@ local function resolveRound(g)
     return true
 end
 
+-- "choose" (1v1) or "Bob, choose" (2v1)
+local function chooseLine(g, seat)
+    if #g.Seats > 1 then return seat.Name .. ", " .. MSG.Choose end
+    return MSG.Choose
+end
+
+-- Between rounds: reshuffle, then ask "Lock in or Change?" EVERY time. "change" rerolls the shuffle (light pattern
+-- again, new roles) and asks again; "lock in" accepts it. Either player can answer in 2v1.
+-- Returns false if the game ended while waiting.
+local function shuffleAndConfirm(g)
+    say(MSG.Reshuffle)
+    shuffleLights(g)
+    if not isLive(g) then return false end
+    while true do
+        g.PreRoles = buildRoles(g)
+        g.LockedIn, g.ChangeReq = false, false
+        say(MSG.LockPrompt)
+        if not isLive(g) then return false end
+        g.Confirming = true
+        local t0 = os.clock()
+        while isLive(g) and not g.LockedIn and not g.ChangeReq do
+            if CONFIG.ConfirmTimeout > 0 and os.clock() - t0 > CONFIG.ConfirmTimeout then
+                g.LockedIn = true
+                say(MSG.ConfirmTimeout)
+            end
+            task.wait(0.1)
+        end
+        g.Confirming = false
+        if not isLive(g) then return false end
+        if g.LockedIn then return true end
+        -- change: reroll the shuffle and ask again
+        say(MSG.Reshuffle)
+        shuffleLights(g)
+        if not isLive(g) then return false end
+        say(MSG.Finished)
+    end
+end
+
 local function runGame(g)
     local firstRound = true
     while isLive(g) do
         if not firstRound then
             if not sleepLive(g, CONFIG.ShuffleDelay) then return end
-            say(MSG.Reshuffle)
-            shuffleLights(g)
-            if not isLive(g) then return end
+            if not shuffleAndConfirm(g) then return end
         end
         firstRound = false
 
         newRound(g)
         if not isLive(g) then return end
 
-        beginTurn(g, "player")
-        say(MSG.Choose)
-        startAbilities(g)
-        if not awaitPlayerTurn(g) then return end
+        -- every player picks in turn (a different cup each), then Femme
+        for i, seat in ipairs(g.Seats) do
+            beginTurn(g, "player", seat)
+            say(chooseLine(g, seat))
+            if i == 1 then startAbilities(g) end
+            if not awaitSeatTurn(g, seat) then return end
+        end
 
         beginTurn(g, "host")
         if not Auto.On then
@@ -1908,29 +2176,53 @@ local function runGame(g)
         end
         if not awaitPick(g, "host") then return end
 
-        if resolveRound(g) then return end
+        local over = resolveRound(g)
+        g.RoundActive = false
+        if over then return end
     end
 end
 
 ------------------------------------------------------------------------ LOBBY FLOW
-local function startHosting()
+local function startHosting(arg)
     if Game then
         notify("A game is running. Say /stop first.")
         return
     end
+    if string.lower(tostring(arg or "")) == "reset" then
+        for i = #cups, 1, -1 do cups[i] = nil end
+    end
+    pruneCups() -- bricks that were deleted or blown up no longer count
     giveCupTool()
-    State = (#cups >= CONFIG.CupMin) and "Ready" or "Setup"
+    State = (#cups >= minCups()) and "Ready" or "Setup"
     rebuildSetupHL()
-    notify("Cup tool added. Tap up to " .. CONFIG.CupMax .. " bricks to make them cups.")
+    notify(string.format("Cup tool added. Cups: %d/%d. Tap bricks to make them cups (/host reset clears them all).",
+        #cups, CONFIG.CupMax))
+end
+
+local function sendWelcome()
+    for _, line in ipairs(MSG.Welcome) do say(line) end
+    say(MSG.HowTo)
 end
 
 local function startLobby(player)
     removeTool("cup")
     clearHL("setup")
     Game = newGame(player)
+    if Mode.TwoVOne then
+        State = "Waiting"
+        say(MSG.WaitSecond)
+    else
+        State = "Lobby"
+        sendWelcome()
+    end
+end
+
+-- 2v1: the second player joins with /play
+local function joinSecond(g, player)
+    if State ~= "Waiting" or #g.Seats >= 2 or seatOf(g, player) then return end
     State = "Lobby"
-    for _, line in ipairs(MSG.Welcome) do say(line) end
-    say(MSG.HowTo)
+    g.Seats[2] = newSeat(player, 2)
+    sendWelcome()
 end
 
 local rulesBusy = false
@@ -1988,16 +2280,59 @@ local function cooledDown(word)
     return true
 end
 
--- /meters, /hand and /cardinfo can be used by you and by the player
-local function handleShared(word, arg)
+-- /2v1 (host): two players drink with Femme. /2v1, /2v1 on, /2v1 off
+local function setTwoVOne(arg)
+    if Game then
+        notify("Finish or /stop the current game first, then switch the mode.")
+        return
+    end
+    local a = string.lower(tostring(arg or ""))
+    if a == "on" then
+        Mode.TwoVOne = true
+    elseif a == "off" then
+        Mode.TwoVOne = false
+    else
+        Mode.TwoVOne = not Mode.TwoVOne
+    end
+    if State == "Setup" or State == "Ready" then
+        State = (#cups >= minCups()) and "Ready" or "Setup"
+    end
+    if Mode.TwoVOne then
+        notify("2v1 mode ON: needs 3+ cups. Two players say /play to drink with Femme.")
+    else
+        notify("2v1 mode OFF: back to one player vs Femme.")
+    end
+end
+
+local function meterLine(g)
+    local parts = { string.format("Femme: %d%%", g.H) }
+    for _, seat in ipairs(g.Seats) do
+        parts[#parts + 1] = string.format("%s: %d%%", seat.Name, seat.P)
+    end
+    return string.format(MSG.Meters, table.concat(parts, " | "))
+end
+
+-- /meters, /hand and /cardinfo can be used by you and by the players
+local function handleShared(word, arg, player)
     local g = Game
     if word == "meters" then
-        if g and cooledDown("meters") then
-            say(string.format(MSG.Meters, g.H, g.Player.DisplayName, g.P))
-        end
+        if g and cooledDown("meters") then say(meterLine(g)) end
         return true
     elseif word == "hand" then
-        if g and cooledDown("hand") then say(handText(g)) end
+        if g and cooledDown("hand") then
+            local mine = seatOf(g, player)
+            if mine then
+                say(tagged(g, mine, handText(mine)))
+            else
+                for _, seat in ipairs(g.Seats) do
+                    if #g.Seats > 1 then
+                        say(seat.Name .. " - " .. handText(seat))
+                    else
+                        say(handText(seat))
+                    end
+                end
+            end
+        end
         return true
     elseif word == "cardinfo" then
         if not cooledDown("cardinfo") then return true end
@@ -2047,14 +2382,16 @@ local function handleChat(player, text)
     -- you (the host)
     if player == LocalPlayer then
         if word == "host" then
-            startHosting()
+            startHosting(arg)
         elseif word == "stop" then
             abortGame("Game stopped.")
         elseif word == "auto" then
             setAuto(arg)
         elseif word == "go" then
             hostGo()
-        elseif handleShared(word, arg) then
+        elseif word == "2v1" then
+            setTwoVOne(arg)
+        elseif handleShared(word, arg, player) then
             return
         elseif g and g.Chooser == "host" then
             local k = choiceIndex(cmd)
@@ -2082,25 +2419,30 @@ local function handleChat(player, text)
     if word == "play" then
         if State == "Ready" then
             startLobby(player)
+        elseif State == "Waiting" then
+            if g then joinSecond(g, player) end
         elseif State == "Setup" then
-            notify(player.DisplayName .. " wants to play, but your cups aren't set yet.")
+            notify(player.DisplayName .. " wants to play, but your cups aren't set yet (need " .. minCups() .. ").")
         end
         return
     end
-    if handleShared(word, arg) then return end
+    if handleShared(word, arg, player) then return end
 
-    if not g or player ~= g.Player then return end
+    local seat = seatOf(g, player)
+    if not seat then return end
 
     if word == "draw" then
         local id = cardKey(arg)
         if id then
-            playCard(g, id)
+            playCard(g, seat, id)
         elseif cooledDown("draw") then
             say("Which card? " .. cardNames() .. ". Example: /draw cool off!")
         end
     elseif word == "start" and State == "Lobby" then
         State = "Difficulty"
         say(MSG.ChooseDifficulty) -- a list: falls back to the next line if Roblox tags the first
+    elseif (word == "lock" or word == "lockin") and g.Confirming then
+        g.LockedIn = true -- between rounds: accepts the next shuffle
     elseif (word == "lock" or word == "lockin") and State == "Confirm" then
         State = "Playing"
         buildGui(g)
@@ -2112,6 +2454,8 @@ local function handleChat(player, text)
                 if isLive(g) then endGame(g) end
             end
         end)
+    elseif word == "change" and g.Confirming then
+        g.ChangeReq = true -- between rounds: rerolls the next shuffle
     elseif word == "change" and State == "Confirm" then
         State = "Shuffling"
         say(MSG.Reshuffle)
@@ -2126,9 +2470,372 @@ local function handleChat(player, text)
         local key = difficultyKey(cmd)
         if key then chooseDifficulty(g, key) end
     elseif g.Chooser == "player" or g.Chooser == "swap" then
-        local k = choiceIndex(cmd)
-        if k then submitChoice(g.Chooser, g.Order[k]) end
+        if g.Turn == seat then
+            local k = choiceIndex(cmd)
+            if k then submitChoice(g.Chooser, g.Order[k]) end
+        end
     end
+end
+
+------------------------------------------------------------------------ INTRO + FEMME TITLE
+-- The intro (decal + title + "created by") shows when the script loads. The animated "Femme Soule" title hovers
+-- above the head of the account named in CONFIG.TitleAccount (like a Roblox name tag), with a decal on top that
+-- changes at random every few seconds. Nobody else gets it, not even whoever is running the script.
+-- NOTE: these GUIs are made on YOUR screen, so only you see them (Roblox doesn't send client-made GUIs to others).
+local ContentProvider = game:GetService("ContentProvider")
+
+local Deco = { dead = false, intro = nil, title = nil }
+
+-- A decal id is not an image id. GetObjects gives us the Decal, and its Texture is the real image to show.
+-- Until that is resolved (or if GetObjects isn't available) the decal id is used directly.
+local decalImages = {} -- decal id -> image to show (filled in the background)
+
+local function decalImage(id)
+    return decalImages[id] or ("rbxassetid://" .. tostring(id))
+end
+
+local function resolveDecals()
+    local ids = { CONFIG.IntroDecal }
+    for _, id in ipairs(CONFIG.Decals) do ids[#ids + 1] = id end
+    for _, id in ipairs(ids) do
+        if Deco.dead then return end
+        if not decalImages[id] then
+            local ok, objs = pcall(function() return game:GetObjects("rbxassetid://" .. tostring(id)) end)
+            if ok and type(objs) == "table" then
+                local d = objs[1]
+                if d and d:IsA("Decal") and d.Texture ~= "" then
+                    decalImages[id] = d.Texture
+                end
+            end
+        end
+    end
+    -- warm the cache so the swaps don't flicker
+    pcall(function()
+        local list = {}
+        for _, id in ipairs(ids) do
+            local l = Instance.new("ImageLabel")
+            l.Image = decalImage(id)
+            list[#list + 1] = l
+        end
+        ContentProvider:PreloadAsync(list)
+        for _, l in ipairs(list) do l:Destroy() end
+    end)
+end
+
+-- pink -> lilac -> sky blue -> lilac -> pink (loops smoothly when the offset slides)
+local function themeSequence()
+    return ColorSequence.new({
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 152, 220)),
+        ColorSequenceKeypoint.new(0.25, Color3.fromRGB(205, 150, 255)),
+        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(130, 205, 255)),
+        ColorSequenceKeypoint.new(0.75, Color3.fromRGB(205, 150, 255)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(255, 152, 220)),
+    })
+end
+
+local function playIntro()
+    local pg = LocalPlayer:WaitForChild("PlayerGui")
+    local cam = workspace.CurrentCamera
+    local vp = cam and cam.ViewportSize or Vector2.new(800, 600)
+    local side = math.clamp(math.floor(math.min(vp.X, vp.Y) * 0.42), 120, 300)
+    local titleSize = math.clamp(math.floor(vp.X * 0.06), 22, 44)
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "DGR_Intro"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 900
+    gui.Parent = pg
+    Deco.intro = gui
+
+    -- everything lives in a CanvasGroup so the whole intro can fade in and out at once
+    local root = Instance.new("CanvasGroup")
+    root.Size = UDim2.fromScale(1, 1)
+    root.BackgroundTransparency = 1
+    root.GroupTransparency = 1
+    root.Parent = gui
+
+    local bg = Instance.new("Frame")
+    bg.Size = UDim2.fromScale(1, 1)
+    bg.BackgroundColor3 = Color3.new(1, 1, 1)
+    bg.BorderSizePixel = 0
+    bg.Parent = root
+    local bgGrad = Instance.new("UIGradient")
+    bgGrad.Color = ColorSequence.new(Color3.fromRGB(38, 10, 56), Color3.fromRGB(10, 6, 24))
+    bgGrad.Rotation = 90
+    bgGrad.Parent = bg
+
+    local box = Instance.new("Frame")
+    box.AnchorPoint = Vector2.new(0.5, 0.5)
+    box.Position = UDim2.fromScale(0.5, 0.46)
+    box.Size = UDim2.new(0.92, 0, 0, side + titleSize + 40)
+    box.BackgroundTransparency = 1
+    box.Parent = root
+    local list = Instance.new("UIListLayout")
+    list.FillDirection = Enum.FillDirection.Vertical
+    list.HorizontalAlignment = Enum.HorizontalAlignment.Center
+    list.VerticalAlignment = Enum.VerticalAlignment.Center
+    list.SortOrder = Enum.SortOrder.LayoutOrder
+    list.Padding = UDim.new(0, 16)
+    list.Parent = box
+
+    -- the decal
+    local img = Instance.new("ImageLabel")
+    img.LayoutOrder = 1
+    img.Size = UDim2.fromOffset(side, side)
+    img.BackgroundTransparency = 1
+    img.ScaleType = Enum.ScaleType.Fit
+    img.Image = decalImage(CONFIG.IntroDecal)
+    img.Parent = box
+    local ic = Instance.new("UICorner")
+    ic.CornerRadius = UDim.new(0, 18)
+    ic.Parent = img
+    local istroke = Instance.new("UIStroke")
+    istroke.Color = Color3.fromRGB(255, 152, 220)
+    istroke.Thickness = 2
+    istroke.Parent = img
+    local iscale = Instance.new("UIScale")
+    iscale.Scale = 0.6
+    iscale.Parent = img
+
+    -- the title
+    local title = Instance.new("TextLabel")
+    title.LayoutOrder = 2
+    title.Size = UDim2.new(1, 0, 0, titleSize + 8)
+    title.BackgroundTransparency = 1
+    title.Font = Enum.Font.GothamBlack
+    title.TextScaled = true
+    title.TextColor3 = Color3.new(1, 1, 1)
+    title.Text = CONFIG.IntroTitle
+    title.Parent = box
+    local tcon = Instance.new("UITextSizeConstraint")
+    tcon.MaxTextSize = titleSize
+    tcon.Parent = title
+    local tg = Instance.new("UIGradient")
+    tg.Color = themeSequence()
+    tg.Parent = title
+    local ts = Instance.new("UIStroke")
+    ts.Color = Color3.fromRGB(70, 20, 90)
+    ts.Thickness = 2
+    ts.Parent = title
+
+    -- small text at the bottom of the screen
+    local credit = Instance.new("TextLabel")
+    credit.AnchorPoint = Vector2.new(0.5, 1)
+    credit.Position = UDim2.new(0.5, 0, 1, -16)
+    credit.Size = UDim2.new(0.9, 0, 0, 18)
+    credit.BackgroundTransparency = 1
+    credit.Font = Enum.Font.GothamMedium
+    credit.TextSize = 13
+    credit.TextColor3 = Color3.fromRGB(255, 152, 220)
+    credit.TextTransparency = 0.1
+    credit.Text = CONFIG.CreditText
+    credit.Parent = root
+
+    -- once the decal is resolved to its image, swap it in
+    task.spawn(function()
+        local t1 = os.clock()
+        while not decalImages[CONFIG.IntroDecal] and os.clock() - t1 < 3 and not Deco.dead do task.wait(0.1) end
+        if decalImages[CONFIG.IntroDecal] and img.Parent then img.Image = decalImages[CONFIG.IntroDecal] end
+    end)
+
+    TweenService:Create(root, TweenInfo.new(0.7, Enum.EasingStyle.Sine), { GroupTransparency = 0 }):Play()
+    TweenService:Create(iscale, TweenInfo.new(0.9, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
+
+    local skip = false
+    local skipConn = UserInputService.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            skip = true
+        end
+    end)
+
+    local t0 = os.clock()
+    while not Deco.dead and gui.Parent do
+        local t = os.clock() - t0
+        if t >= CONFIG.IntroTime or (skip and t > 0.8) then break end
+        img.Rotation = 3 * math.sin(t * 1.6)
+        if t > 1 then iscale.Scale = 1 + 0.03 * math.sin(t * 2.4) end
+        tg.Offset = Vector2.new(0.5 * math.sin(t * 1.6), 0)
+        ts.Thickness = 1.6 + 0.8 * (0.5 + 0.5 * math.sin(t * 3))
+        istroke.Color = Color3.fromHSV(0.85 + 0.06 * math.sin(t * 2), 0.55, 1)
+        RunService.Heartbeat:Wait()
+    end
+    skipConn:Disconnect()
+    if not Deco.dead and gui.Parent then
+        TweenService:Create(root, TweenInfo.new(0.6, Enum.EasingStyle.Sine), { GroupTransparency = 1 }):Play()
+        task.wait(0.65)
+    end
+    pcall(function() gui:Destroy() end)
+    if Deco.intro == gui then Deco.intro = nil end
+end
+
+-- The "Femme Soule" title: a small name-tag style BillboardGui above the head of CONFIG.TitleAccount.
+-- Animations: hovering, a swaying decal that "pops" every time it changes, shimmering theme colors,
+-- a pulsing glow outline and little sparkles rising around the text.
+local function buildTitle(char)
+    if Deco.dead or not CONFIG.TitleEnabled then return end
+    local head = char:WaitForChild("Head", 5)
+    if not head or Deco.dead then return end
+    if Deco.title then pcall(function() Deco.title:Destroy() end) end
+
+    local decals = CONFIG.Decals
+    if #decals == 0 then decals = { CONFIG.IntroDecal } end
+
+    local gui = Instance.new("BillboardGui")
+    gui.Name = "DGR_Title"
+    gui.Adornee = head
+    gui.Size = UDim2.fromOffset(190, 128)
+    gui.StudsOffset = Vector3.new(0, CONFIG.TitleHeight, 0)
+    gui.AlwaysOnTop = false
+    gui.LightInfluence = 0
+    gui.MaxDistance = 150
+    gui.Parent = head
+    Deco.title = gui
+
+    local holder = Instance.new("Frame")
+    holder.Size = UDim2.fromScale(1, 1)
+    holder.BackgroundTransparency = 1
+    holder.Parent = gui
+
+    -- the decal on top of the title
+    local current = decals[math.random(#decals)]
+    local img = Instance.new("ImageLabel")
+    img.AnchorPoint = Vector2.new(0.5, 0)
+    img.Position = UDim2.new(0.5, 0, 0, 2)
+    img.Size = UDim2.fromOffset(72, 72)
+    img.BackgroundTransparency = 1
+    img.ScaleType = Enum.ScaleType.Fit
+    img.Image = decalImage(current)
+    img.Parent = holder
+    local ic = Instance.new("UICorner")
+    ic.CornerRadius = UDim.new(0, 12)
+    ic.Parent = img
+    local istroke = Instance.new("UIStroke")
+    istroke.Color = Color3.fromRGB(255, 152, 220)
+    istroke.Thickness = 1.5
+    istroke.Parent = img
+    local iscale = Instance.new("UIScale")
+    iscale.Parent = img
+
+    -- the title text
+    local label = Instance.new("TextLabel")
+    label.AnchorPoint = Vector2.new(0.5, 0)
+    label.Position = UDim2.new(0.5, 0, 0, 78)
+    label.Size = UDim2.new(1, 0, 0, 30)
+    label.BackgroundTransparency = 1
+    label.Font = Enum.Font.GothamBlack
+    label.TextSize = 22
+    label.TextColor3 = Color3.new(1, 1, 1)
+    label.Text = CONFIG.TitleText
+    label.Parent = holder
+    local lg = Instance.new("UIGradient")
+    lg.Color = themeSequence()
+    lg.Parent = label
+    local ls = Instance.new("UIStroke")
+    ls.Color = Color3.fromRGB(70, 20, 90)
+    ls.Thickness = 1.5
+    ls.Parent = label
+
+    -- sparkles (little diamonds) that float up and fade around the title
+    local sparks = {}
+    local sparkColors = { Color3.fromRGB(255, 152, 220), Color3.fromRGB(205, 150, 255), Color3.fromRGB(130, 205, 255) }
+    for i = 1, 6 do
+        local f = Instance.new("Frame")
+        local size = 5 + (i % 3) * 2
+        f.AnchorPoint = Vector2.new(0.5, 0.5)
+        f.Size = UDim2.fromOffset(size, size)
+        f.BackgroundColor3 = sparkColors[(i % 3) + 1]
+        f.BorderSizePixel = 0
+        f.BackgroundTransparency = 1
+        f.Rotation = 45
+        f.Parent = holder
+        sparks[i] = { f = f, x = 0.1 + 0.8 * (i - 1) / 5, speed = 0.3 + 0.08 * (i % 3), phase = i / 6 }
+    end
+
+    local function alive()
+        return gui.Parent ~= nil and not Deco.dead
+    end
+    local swapT = -10
+
+    -- the decal changes at random every DecalSwapMin..DecalSwapMax seconds (never to the same one twice in a row)
+    task.spawn(function()
+        while alive() do
+            local waitT = CONFIG.DecalSwapMin + math.random() * math.max(0, CONFIG.DecalSwapMax - CONFIG.DecalSwapMin)
+            local w0 = os.clock()
+            while alive() and os.clock() - w0 < waitT do task.wait(0.1) end
+            if not alive() then break end
+            local nextId = current
+            if #decals > 1 then
+                for _ = 1, 20 do
+                    nextId = decals[math.random(#decals)]
+                    if nextId ~= current then break end
+                end
+            end
+            TweenService:Create(img, TweenInfo.new(0.22), { ImageTransparency = 1 }):Play()
+            task.wait(0.25)
+            if not alive() then break end
+            current = nextId
+            img.Image = decalImage(current)
+            swapT = os.clock()
+            TweenService:Create(img, TweenInfo.new(0.22), { ImageTransparency = 0 }):Play()
+        end
+    end)
+
+    -- the animation loop
+    task.spawn(function()
+        local t0 = os.clock()
+        while alive() do
+            local t = os.clock() - t0
+            gui.StudsOffset = Vector3.new(0, CONFIG.TitleHeight + 0.22 * math.sin(t * 2.1), 0) -- hovering
+            local bump = math.max(0, 1 - (os.clock() - swapT) / 0.45)                         -- pop after a swap
+            img.Rotation = 5 * math.sin(t * 1.7)
+            iscale.Scale = 1 + 0.05 * math.sin(t * 2.6) + 0.18 * bump * bump
+            istroke.Color = Color3.fromHSV(0.85 + 0.06 * math.sin(t * 2), 0.55, 1)
+            lg.Offset = Vector2.new(0.5 * math.sin(t * 1.6), 0)                                -- shimmering colors
+            ls.Thickness = 1.3 + 0.7 * (0.5 + 0.5 * math.sin(t * 3.2))                         -- glow pulse
+            label.Rotation = 1.5 * math.sin(t * 1.3)
+            for _, sp in ipairs(sparks) do
+                local ph = (t * sp.speed + sp.phase) % 1
+                sp.f.Position = UDim2.new(sp.x, 0, 0, 108 - ph * 74)
+                sp.f.BackgroundTransparency = 1 - math.sin(ph * math.pi) * 0.9
+                sp.f.Rotation = 45 + ph * 120
+            end
+            RunService.Heartbeat:Wait()
+        end
+    end)
+end
+
+local function startDecor()
+    task.spawn(function() pcall(resolveDecals) end)
+    if CONFIG.IntroEnabled then
+        task.spawn(function()
+            local ok, err = pcall(playIntro)
+            if not ok then warn("[DGR] intro failed: " .. tostring(err)) end
+        end)
+    end
+    if CONFIG.TitleEnabled then
+        -- only the account named in CONFIG.TitleAccount gets the title (it follows them when they join or respawn)
+        local wanted = string.lower(CONFIG.TitleAccount)
+        local function attach(char)
+            task.spawn(function()
+                local ok, err = pcall(buildTitle, char)
+                if not ok then warn("[DGR] title failed: " .. tostring(err)) end
+            end)
+        end
+        local function hookTarget(p)
+            if string.lower(p.Name) ~= wanted then return end
+            if p.Character then attach(p.Character) end
+            conns[#conns + 1] = p.CharacterAdded:Connect(attach)
+        end
+        for _, p in ipairs(Players:GetPlayers()) do hookTarget(p) end
+        conns[#conns + 1] = Players.PlayerAdded:Connect(hookTarget)
+    end
+end
+
+local function decorCleanup()
+    Deco.dead = true
+    if Deco.intro then pcall(function() Deco.intro:Destroy() end) end
+    if Deco.title then pcall(function() Deco.title:Destroy() end) end
 end
 
 ------------------------------------------------------------------------ HOOKS
@@ -2168,7 +2875,7 @@ pcall(function()
 end)
 
 conns[#conns + 1] = Players.PlayerRemoving:Connect(function(p)
-    if Game and p == Game.Player then abortGame(p.DisplayName .. " left. Game ended.") end
+    if Game and seatOf(Game, p) then abortGame(p.DisplayName .. " left. Game ended.") end
 end)
 
 conns[#conns + 1] = LocalPlayer.CharacterAdded:Connect(function()
@@ -2179,7 +2886,15 @@ end)
 
 -- touch-to-pick (polls every 0.1s)
 local acc = 0
+local pruneAcc = 0
 conns[#conns + 1] = RunService.Heartbeat:Connect(function(dt)
+    -- twice a second: forget cups whose brick was deleted or blown up
+    pruneAcc = pruneAcc + dt
+    if pruneAcc >= 0.5 then
+        pruneAcc = 0
+        local okCheck, errCheck = pcall(checkCups)
+        if not okCheck then warn("[DGR] cup check failed: " .. tostring(errCheck)) end
+    end
     acc = acc + dt
     if acc < 0.1 then return end
     acc = 0
@@ -2214,10 +2929,12 @@ env.DGR_Cleanup = function()
     removeTool("cup")
     removeTool("swap")
     removeTool("extra")
+    decorCleanup()
     for k in pairs(HL) do clearHL(k) end
     env.DGR_Cleanup = nil
 end
 
 lbLoad()
 buildHelpGui()
+startDecor()
 notify("Loaded. Say /host to get the cup tool, /auto for auto mode. Tap the pink ? button for commands.")
